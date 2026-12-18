@@ -7,12 +7,15 @@ Supports scan, analyze, clean, and tool checking workflows.
 
 import json
 import os
+import shlex
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 
 from .config import Config, load, load_auto, default_config
-from .scanner import Scanner, ScanOptions, ScanResult
+from .scanner import Scanner, ScanOptions, ScanResult, open_private
 from .analyzer import Analyzer, AnalyzeOptions
 from .cleaner import (
     Cleaner,
@@ -110,10 +113,55 @@ def save_scan_result(result: ScanResult, path: str) -> None:
     JSONL lines the scanner writes): a file name that is not valid UTF-8
     then cannot make the write fail. The JSON is built before the file is
     opened. Raises OSError when the file cannot be written.
+
+    The file holds the secret values in clear: it is written with mode 0600
+    (open_private), also when it already existed with other permissions.
     """
     text = json.dumps(result.to_dict(), indent=2)
-    with open(path, "w", encoding="utf-8", newline="\n") as f:
+    with open_private(path, encoding="utf-8", newline="\n") as f:
         f.write(text)
+
+
+def scan_file_exposure_warning(path: str) -> Optional[str]:
+    """The warning to show after a scan when its output file holds the secret
+    values in clear (it always does) inside a git repository, without being
+    ignored there: the file could be committed, and publish every secret
+    again. None when the directory of path is not in a git work tree, when
+    git ignores the file (git check-ignore exits with status 0), or when git
+    is missing or fails: only "inside a work tree and not ignored" (exit
+    status 1) warns. A file git already tracks is not reported as ignored.
+    """
+    try:
+        directory, name = os.path.split(os.path.abspath(path))
+        # The real directory: git compares the path with its own spelling of
+        # the work tree, which is a real path.
+        directory = os.path.realpath(directory)
+        top = subprocess.run(
+            ["git", "-C", directory, "rev-parse", "--show-toplevel"],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+        )
+        if top.returncode != 0:
+            return None
+        ignored = subprocess.run(
+            ["git", "-C", directory, "check-ignore", "-q", "--", os.path.join(directory, name)],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return None
+    if ignored.returncode != 1:
+        return None
+    toplevel = os.fsdecode(top.stdout).strip()
+    return (
+        f"{path} holds the secret values in clear and is inside the git repository "
+        f"{toplevel} without being ignored. Do not commit it: add it to .gitignore, "
+        "or save it outside the repository, and delete it when you are done."
+    )
+
+
+def _shell_quote(path: str) -> str:
+    """path as one word of a shell command line (POSIX quoting; a Windows path
+    is shown as it is)."""
+    return shlex.quote(path) if os.name == "posix" else path
 
 
 def run_scan(
@@ -174,7 +222,8 @@ def clean_options(loaded: LoadSecretsResult, tool: str, dry_run: bool) -> CleanO
     "yes" to a confirmation that says history is rewritten: force is then
     set (see CleanOptions.force; git-filter-repo refuses any repository that
     is not a fresh clone without it). A dry run is not forced and changes
-    nothing. The backup branch is kept (no_backup False).
+    nothing. The backup bundle is kept (no_backup False): Cleaner.clean writes
+    it, outside the repository, before it rewrites history.
     """
     return CleanOptions(
         tool=tool,
@@ -324,6 +373,14 @@ def _scan_workflow() -> None:
                 )
             )
 
+        # The output file holds the secret values in clear (it is written
+        # with mode 0600): tell when it sits, not ignored, in a git
+        # repository, where it could be committed.
+        exposure = scan_file_exposure_warning(output_file)
+        if exposure:
+            print()
+            print(warning(exposure))
+
         print()
         input("Press Enter to continue...")
 
@@ -410,6 +467,18 @@ def _analyze_workflow() -> None:
         input("Press Enter to continue...")
 
 
+def _print_rewrite_unknown_notice() -> None:
+    """What the user cannot see when clean() ends without a result (Ctrl-C, or
+    an exception) during a history rewrite: it may be done or half done, and
+    the backup bundle written before it holds the old history, secrets
+    included."""
+    print(warning("History may already have been rewritten, and the old commits deleted."))
+    print(warning("Check git status and git log --all before running Clean again."))
+    print(warning("The backup bundle written before the rewrite, if it got that far, is the file"))
+    print(warning("*-before-clean-*.bundle next to the repository, or in " + tempfile.gettempdir() + "."))
+    print(warning("It still holds the secrets: git clone <bundle> <new folder> restores the old history."))
+
+
 def _clean_workflow() -> None:
     """Interactive clean workflow."""
     _clear_screen()
@@ -491,6 +560,9 @@ def _clean_workflow() -> None:
                     print(warning("Uncommitted changes are only allowed in the files the scan listed: commit the others first."))
                 print(warning("The clean stops, and changes nothing, if the repository has stash entries,"))
                 print(warning("other worktrees, or a rebase, merge, cherry-pick, revert or bisect in progress."))
+                print(warning("Before it rewrites anything, the clean writes a backup bundle of the whole repository"))
+                print(warning("(a git bundle) outside it, next to it or in the temp directory, and changes nothing if it cannot."))
+                print(warning("That file still holds the secrets: keep it private, and delete it once the clean is checked."))
                 print(warning("You will then have to force push (git push --force --all, git push --force --tags),"))
                 print(warning("and every collaborator will have to clone the repository again."))
             print()
@@ -526,12 +598,13 @@ def _clean_workflow() -> None:
         print(f"Files modified:    {clean_result.files_modified}")
         print(f"Dry run:           {'Yes' if dry_run else 'No'}")
 
-        if clean_result.backup_branch:
-            print(f"Backup branch:     {clean_result.backup_branch}")
-            if clean_result.source != "current":
-                # The branch is rewritten with every other ref, and the old
-                # commits are then deleted: it brings nothing back.
-                print(muted("                   Not a restore point: history was rewritten, and this branch too."))
+        if clean_result.backup_bundle:
+            # Given whether the clean succeeded or not: after a failure it is
+            # what brings the old history back.
+            bundle = clean_result.backup_bundle
+            print(f"Backup:            {bundle}")
+            print(muted(f"                   Restore it with: git clone {_shell_quote(bundle)} <new folder>"))
+            print(muted("                   This file still holds the secrets: keep it private, and delete it once the clean is checked."))
 
         if clean_result.preview_secrets and dry_run:
             print()
@@ -562,15 +635,14 @@ def _clean_workflow() -> None:
         print()
         print(warning("Clean cancelled."))
         if cleaning:
-            # clean() returns no result when it is interrupted: tell what
-            # the user cannot see.
-            print(warning("History may already have been rewritten, and the old commits deleted."))
-            print(warning("Check git status and git log --all before running Clean again."))
-            print(warning("The backup-before-clean-* branch, if it was created, is rewritten with the"))
-            print(warning("others: it is no restore point once the rewrite ran."))
+            _print_rewrite_unknown_notice()
         input("Press Enter to continue...")
     except Exception as e:
         print(error(f"Clean failed: {e}"))
+        if cleaning:
+            # clean() raised instead of returning a result: the backup bundle
+            # it may have written is not in a result either.
+            _print_rewrite_unknown_notice()
         import traceback
 
         print(traceback.format_exc())

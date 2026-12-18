@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import stat
 import subprocess
 import tempfile
 import threading
@@ -119,6 +120,29 @@ class ScanOptions:
 
 
 # Helper Functions
+
+def open_private(path: str, encoding: Optional[str] = None, newline: Optional[str] = None):
+    """open(path, "w", encoding=encoding, newline=newline), for a file that
+    holds secret values in clear (a scan output file): created with mode
+    0600, and set to 0600 when it already existed with other permissions
+    (0644 from an earlier run). The file is truncated before the mode is
+    changed, so the old content is never exposed longer than it already was
+    and the new one is only written once the file is private. A file that is
+    not a regular file (a pipe, /dev/null) is left as it is; no mode on
+    Windows. Raises OSError, and then closes what it opened.
+    """
+    # O_BINARY: on Windows os.open translates "\n" itself, and the text layer
+    # of os.fdopen would translate it a second time.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        if hasattr(os, "fchmod") and stat.S_ISREG(os.fstat(fd).st_mode):
+            os.fchmod(fd, 0o600)
+    except BaseException:
+        os.close(fd)
+        raise
+    return os.fdopen(fd, "w", encoding=encoding, newline=newline)
+
 
 def mask_secret(value: str) -> str:
     """Mask a secret value: show first 2 and last 2 chars, replace middle with asterisks."""
@@ -633,7 +657,7 @@ class Scanner:
         keywords = self.config.get_all_keywords()
         seen: Set[str] = set()
 
-        with open(output_path, 'w') as f:
+        with open_private(output_path) as f:
             for i, keyword in enumerate(keywords):
                 self._stream_keyword(repo_path, keyword, opts.branch, f, seen)
 
@@ -848,7 +872,7 @@ class Scanner:
 
         seen: Set[str] = set()
 
-        with open(output_path, 'w') as f:
+        with open_private(output_path) as f:
             for root, dirs, files in os.walk(repo_path):
                 if ".git" in dirs:
                     dirs.remove(".git")
@@ -990,7 +1014,7 @@ class Scanner:
         seen_current: Set[str] = set()
         seen_history: Set[str] = set()
 
-        with open(output_path, 'w') as f, tempfile.TemporaryDirectory(prefix="gitsecret-scan-") as tmp:
+        with open_private(output_path) as f, tempfile.TemporaryDirectory(prefix="gitsecret-scan-") as tmp:
             current_part = os.path.join(tmp, "current.jsonl")
             history_part = os.path.join(tmp, "history.jsonl")
             self.scan_current_stream(repo_path, current_part)

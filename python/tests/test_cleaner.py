@@ -13,6 +13,7 @@ skipped where it is not installed.
 
 import dataclasses
 import os
+import pathlib
 import shutil
 import signal
 import stat
@@ -31,11 +32,12 @@ from tests.test_flux import (
     HAS_FILTER_REPO,
     HAS_GIT,
     LOCAL_ENV,
+    POSIX_MODES,
     VALUES,
     WEB_ENV,
     _FlowRepoMixin,
 )
-from tests.test_scanner import _git
+from tests.test_scanner import _backup_bundles, _git
 
 
 def _completed(code):
@@ -154,7 +156,7 @@ class HiddenPathsTest(unittest.TestCase):
 @unittest.skipIf(not HAS_GIT, "git not available")
 class CleanRefusalTest(_FlowRepoMixin, unittest.TestCase):
     """Before it rewrites history, Cleaner.clean refuses, with a message and
-    before anything is touched (no backup branch, no tool run), what the
+    before anything is touched (no backup bundle, no tool run), what the
     rewrite would damage: a tracked file with uncommitted changes that the
     clean does not rewrite (git-filter-repo ends with git reset --hard),
     stash entries, other worktrees, an operation in progress, files git
@@ -189,7 +191,8 @@ class CleanRefusalTest(_FlowRepoMixin, unittest.TestCase):
         for text in expected:
             self.assertIn(text, result.message)
         self.assertEqual([], [v for v in VALUES if v in result.message])
-        self.assertEqual("", result.backup_branch)
+        self.assertEqual("", result.backup_bundle)
+        self.assertEqual([], _backup_bundles(self.repo))
         self.assertEqual("", _git(self.repo, "branch", "--list", "backup-before-clean-*").stdout)
         self.assertEqual(before, self.snapshot())
         return result
@@ -336,7 +339,8 @@ class DetachedHeadTest(_FlowRepoMixin, unittest.TestCase):
                 self.assertIn(tool + " would leave it on the old commits", result.message)
                 self.assertIn("git switch <branch>", result.message)
                 self.assertEqual([], [v for v in VALUES if v in result.message])
-                self.assertEqual("", result.backup_branch)
+                self.assertEqual("", result.backup_bundle)
+                self.assertEqual([], _backup_bundles(self.repo))
                 self.assertEqual(
                     "", _git(self.repo, "branch", "--list", "backup-before-clean-*").stdout
                 )
@@ -395,7 +399,7 @@ class FilterRepoMarkerTest(_FlowRepoMixin, unittest.TestCase):
 @unittest.skipIf(not HAS_GIT, "git not available")
 class NotARepositoryTest(_FlowRepoMixin, unittest.TestCase):
     """A directory that is not in a git repository is refused, with a
-    message, before a backup branch or a tool."""
+    message, before a backup bundle or a tool."""
 
     def test_a_directory_that_is_not_a_repository_is_refused(self):
         self.make_flow_repo()
@@ -414,7 +418,7 @@ class NotARepositoryTest(_FlowRepoMixin, unittest.TestCase):
         self.assertFalse(result.success)
         self.assertTrue(result.message.startswith("Cannot clean history: "), result.message)
         self.assertIn("is not a git work tree", result.message)
-        self.assertEqual("", result.backup_branch)
+        self.assertEqual("", result.backup_bundle)
         self.assertEqual([], os.listdir(tmp.name))
 
 
@@ -854,12 +858,523 @@ class SecretOrderTest(_FlowRepoMixin, unittest.TestCase):
         self.assertEqual(2, result.secrets_removed)
 
 
+@unittest.skipIf(not HAS_GIT, "git not available")
+class BackupBundleTest(_FlowRepoMixin, unittest.TestCase):
+    """Before it rewrites history, Cleaner.clean writes a real backup: a git
+    bundle of the whole repository, outside it, verified, private (0600).
+    The "backup branch" of the old code was rewritten by every tool and
+    saved nothing. When the bundle cannot be written nothing is changed. The
+    end-to-end checks are those of clean_like_the_menu (assert_real_backup)."""
+
+    def setUp(self):
+        self.make_flow_repo()
+        self.loaded = self.scan_and_load("full")
+
+    def clean(self, tool="filter-branch", **changes):
+        options = dataclasses.replace(
+            tui.clean_options(self.loaded, tool, dry_run=False), **changes
+        )
+        return Cleaner().clean(self.repo, self.loaded.secrets, options)
+
+    def snapshot(self):
+        return (
+            _git(self.repo, "for-each-ref").stdout,
+            _git(self.repo, "rev-parse", "HEAD").stdout,
+            _git(self.repo, "log", "--all", "-p").stdout,
+            _git(self.repo, "stash", "list").stdout,
+            self.status(),
+            tuple(self.read_bytes(n) for n in (".env", "web/.env")),
+        )
+
+    def test_filter_branch_clean_writes_a_real_backup(self):
+        result = self.clean_like_the_menu(self.loaded, "filter-branch")
+        self.assertEqual([os.path.realpath(result.backup_bundle)], _backup_bundles(self.repo))
+
+    @unittest.skipIf(not HAS_FILTER_REPO, "git-filter-repo not installed")
+    def test_filter_repo_clean_writes_a_real_backup(self):
+        result = self.clean_like_the_menu(self.loaded, "filter-repo")
+        self.assertEqual([os.path.realpath(result.backup_bundle)], _backup_bundles(self.repo))
+
+    def test_the_backup_is_written_before_anything_is_changed(self):
+        # The uncommitted content of a listed file is copied, and the work
+        # tree reset, before the tool runs: the bundle comes first.
+        self.write_text(".env", LOCAL_ENV)
+        self.loaded = self.scan_and_load("full")
+        seen = {}
+        real_keep_copy = Cleaner._keep_copy
+
+        def keep_copy(cleaner_, saved):
+            seen["bundles"] = _backup_bundles(self.repo)
+            seen["work tree"] = self.read_bytes(".env")
+            seen["refs"] = _git(self.repo, "for-each-ref").stdout
+            return real_keep_copy(cleaner_, saved)
+
+        refs = _git(self.repo, "for-each-ref").stdout
+        with mock.patch.object(Cleaner, "_keep_copy", autospec=True, side_effect=keep_copy):
+            with mock.patch.object(Cleaner, "_clean_with_filter_branch", return_value=None):
+                result = self.clean()
+        self.assertTrue(result.success, result.message)
+        self.assertEqual([os.path.realpath(result.backup_bundle)], seen["bundles"])
+        self.assertEqual(LOCAL_ENV.encode("utf-8"), seen["work tree"])
+        self.assertEqual(refs, seen["refs"])
+
+    def test_a_clean_that_fails_after_the_backup_still_gives_it(self):
+        with mock.patch.object(
+            Cleaner,
+            "_clean_with_filter_branch",
+            side_effect=subprocess.CalledProcessError(1, ["git", "filter-branch"]),
+        ):
+            result = self.clean()
+        self.assertFalse(result.success)
+        self.assertIn("Failed to clean history with filter-branch", result.message)
+        self.assertEqual([os.path.realpath(result.backup_bundle)], _backup_bundles(self.repo))
+        _git(self.repo, "bundle", "verify", result.backup_bundle)
+
+    def test_a_refused_clean_writes_no_backup(self):
+        self.write_text("README.md", "hello\n")  # a tracked-file change the clean does not rewrite
+        _git(self.repo, "add", "README.md")
+        _git(self.repo, "commit", "-q", "-m", "readme")
+        self.write_text("README.md", "hello world\n")
+        result = self.clean()
+        self.assertFalse(result.success)
+        self.assertTrue(result.message.startswith("Cannot clean history: uncommitted"), result.message)
+        self.assertEqual("", result.backup_bundle)
+        self.assertEqual([], _backup_bundles(self.repo))
+
+    def failing_git(self, failing_subcommand, stderr):
+        """A subprocess.run that fails "git bundle <failing_subcommand>" with
+        this stderr, and runs everything else for real."""
+        real_run = subprocess.run
+
+        def run(cmd, **kwargs):
+            if list(cmd[:3]) == ["git", "bundle", failing_subcommand]:
+                raise subprocess.CalledProcessError(128, cmd, stderr=stderr)
+            return real_run(cmd, **kwargs)
+
+        return mock.patch.object(cleaner.subprocess, "run", side_effect=run)
+
+    def assert_refused_for_the_backup(self, failing_subcommand, stderr, reason):
+        """The clean is refused, nothing was changed, no file is left."""
+        self.write_text(".env", LOCAL_ENV)  # a listed file with uncommitted changes
+        self.loaded = self.scan_and_load("full")
+        before = self.snapshot()
+        with mock.patch.object(Cleaner, "_keep_copy") as keep_copy:
+            with mock.patch.object(Cleaner, "_rewrite_history") as rewrite:
+                with self.failing_git(failing_subcommand, stderr):
+                    result = self.clean()
+        self.assertFalse(result.success)
+        self.assertTrue(
+            result.message.startswith("Cannot clean history: the backup could not be written ("),
+            result.message,
+        )
+        self.assertTrue(result.message.endswith("). Nothing was changed."), result.message)
+        self.assertIn(reason, result.message)
+        self.assertEqual([], [v for v in VALUES + ["WorkTree99!"] if v in result.message])
+        self.assertEqual("", result.backup_bundle)
+        keep_copy.assert_not_called()
+        rewrite.assert_not_called()
+        self.assertEqual([], _backup_bundles(self.repo))  # no partial file, in either place
+        self.assertEqual(before, self.snapshot())
+        return result
+
+    def test_a_bundle_that_cannot_be_written_refuses_the_clean(self):
+        self.assert_refused_for_the_backup(
+            "create", b"error: no space\nfatal: No space left on device\n", "No space left on device"
+        )
+
+    def test_a_bundle_that_does_not_verify_refuses_the_clean_and_is_removed(self):
+        # The file was written, then rejected: it must not stay behind.
+        self.assert_refused_for_the_backup(
+            "verify", b"error: The bundle is incomplete\n", "The bundle is incomplete"
+        )
+
+    def test_a_backup_that_is_interrupted_leaves_no_file(self):
+        real_run = subprocess.run
+
+        def run(cmd, **kwargs):
+            if list(cmd[:3]) == ["git", "bundle", "create"]:
+                raise KeyboardInterrupt
+            return real_run(cmd, **kwargs)
+
+        before = self.snapshot()
+        with mock.patch.object(cleaner.subprocess, "run", side_effect=run):
+            with self.assertRaises(KeyboardInterrupt):
+                self.clean()
+        self.assertEqual([], _backup_bundles(self.repo))
+        self.assertEqual(before, self.snapshot())
+
+    def test_no_backup_writes_no_bundle(self):
+        result = self.clean(no_backup=True)
+        self.assertTrue(result.success, result.message)
+        self.assertEqual("", result.backup_bundle)
+        self.assertEqual([], _backup_bundles(self.repo))
+        log = _git(self.repo, "log", "--all", "-p").stdout
+        self.assertEqual([], [v for v in VALUES if v in log])
+
+    def test_a_dry_run_writes_no_bundle(self):
+        before = self.snapshot()
+        result = Cleaner().clean(
+            self.repo, self.loaded.secrets, tui.clean_options(self.loaded, "filter-branch", dry_run=True)
+        )
+        self.assertTrue(result.success, result.message)
+        self.assertEqual("", result.backup_bundle)
+        self.assertEqual([], _backup_bundles(self.repo))
+        self.assertEqual(before, self.snapshot())
+
+    def test_a_clean_of_the_current_files_only_writes_no_bundle(self):
+        # History is not rewritten: nothing to bring back.
+        self.loaded = dataclasses.replace(self.loaded, source="current")
+        result = self.clean()
+        self.assertTrue(result.success, result.message)
+        self.assertEqual("", result.backup_bundle)
+        self.assertEqual([], _backup_bundles(self.repo))
+
+    def test_no_backup_branch_is_created_any_more(self):
+        self.clean()
+        self.assertEqual("", _git(self.repo, "branch", "--list", "backup-before-clean-*").stdout)
+        self.assertEqual("", _git(self.repo, "branch", "--list", "backup*").stdout)
+
+    def test_an_existing_file_is_never_overwritten(self):
+        work = os.path.realpath(self.repo)
+        base = os.path.join(os.path.dirname(work), os.path.basename(work) + "-before-clean-20260102-030405")
+        with open(base + ".bundle", "wb") as f:
+            f.write(b"somebody else's file")
+        with mock.patch.object(cleaner.time, "strftime", return_value="20260102-030405"):
+            second = Cleaner()._write_backup(work)
+            third = Cleaner()._write_backup(work)
+        self.assertEqual([base + "-2.bundle", base + "-3.bundle"], [second, third])
+        with open(base + ".bundle", "rb") as f:
+            self.assertEqual(b"somebody else's file", f.read())
+        for path in (second, third):
+            _git(self.repo, "bundle", "verify", path)
+
+    @unittest.skipIf(os.name == "nt", "no symbolic links without a privilege")
+    def test_a_symbolic_link_in_the_way_is_not_followed(self):
+        # A name that is a (dangling) link, in a shared directory such as /tmp:
+        # O_EXCL does not follow it, the next name is taken.
+        work = os.path.realpath(self.repo)
+        base = os.path.join(os.path.dirname(work), os.path.basename(work) + "-before-clean-20260102-030405")
+        target = self.out_path("target.bundle")
+        os.symlink(target, base + ".bundle")  # removed with the other backups of the repository
+        with mock.patch.object(cleaner.time, "strftime", return_value="20260102-030405"):
+            path = Cleaner()._write_backup(work)
+        self.assertEqual(base + "-2.bundle", path)
+        self.assertFalse(os.path.lexists(target))
+
+    def test_the_bundle_is_never_written_in_the_repository(self):
+        work = os.path.realpath(self.repo)
+        git_dir = os.path.join(work, ".git")
+        os.mkdir(os.path.join(work, "sub"))
+        directories = [work, os.path.join(work, "sub"), git_dir, os.path.join(git_dir, "objects")]
+        if os.name != "nt":
+            link = self.out_path("link-to-the-repository")
+            os.symlink(work, link)  # the real path is checked, not the spelling
+            directories.append(link)
+        before = self.status()
+        for directory in directories:
+            with self.subTest(directory=directory):
+                with self.assertRaises(OSError) as raised:
+                    cleaner._create_bundle(work, directory, "proj", "20260102-030405", (work, git_dir))
+                self.assertIn("inside the repository", str(raised.exception))
+        self.assertEqual(before, self.status())
+        self.assertEqual([], _backup_bundles(self.repo))
+
+    @unittest.skipIf(
+        os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() == 0,
+        "needs a directory its user cannot write to",
+    )
+    def test_a_parent_that_cannot_be_written_falls_back_to_the_temp_directory(self):
+        parent = tempfile.TemporaryDirectory()
+        self.addCleanup(parent.cleanup)
+        project = os.path.join(parent.name, "proj")
+        shutil.copytree(self.repo, project)
+        self.repo = project
+        fallback = tempfile.TemporaryDirectory()
+        self.addCleanup(fallback.cleanup)
+        os.chmod(parent.name, 0o500)
+        self.addCleanup(os.chmod, parent.name, 0o700)  # before parent.cleanup
+        with mock.patch.object(tempfile, "gettempdir", return_value=fallback.name):
+            result = self.clean()
+        self.assertTrue(result.success, result.message)
+        bundle = os.path.realpath(result.backup_bundle)
+        self.assertEqual(os.path.realpath(fallback.name), os.path.dirname(bundle))
+        self.assertRegex(os.path.basename(bundle), r"^proj-before-clean-[0-9]{8}-[0-9]{6}\.bundle$")
+        self.assertEqual(["proj"], os.listdir(parent.name))
+        if POSIX_MODES:
+            self.assertEqual(0o600, stat.S_IMODE(os.stat(bundle).st_mode))
+        _git(self.repo, "bundle", "verify", bundle)
+
+    def test_a_shallow_clone_is_refused_and_nothing_is_changed(self):
+        # "git bundle verify" accepts the bundle of a shallow clone, but
+        # "git clone <bundle>" cannot restore it: no backup, no clean.
+        parent = tempfile.TemporaryDirectory()
+        self.addCleanup(parent.cleanup)
+        shallow = os.path.join(parent.name, "shallow")
+        _git(parent.name, "clone", "-q", "--depth", "1", pathlib.Path(self.repo).as_uri(), shallow)
+        self.assertEqual("true\n", _git(shallow, "rev-parse", "--is-shallow-repository").stdout)
+        self.repo = shallow
+        before = self.snapshot()
+        with mock.patch.object(Cleaner, "_rewrite_history") as rewrite:
+            result = self.clean()
+        self.assertFalse(result.success)
+        self.assertTrue(
+            result.message.startswith(
+                "Cannot clean history: the backup could not be written (the repository is a shallow clone"
+            ),
+            result.message,
+        )
+        self.assertIn("git fetch --unshallow", result.message)
+        self.assertTrue(result.message.endswith("). Nothing was changed."), result.message)
+        self.assertEqual("", result.backup_bundle)
+        rewrite.assert_not_called()
+        self.assertEqual([], _backup_bundles(self.repo))
+        self.assertEqual(before, self.snapshot())
+
+        # What the message asks for makes the clean, and its backup, work.
+        _git(shallow, "fetch", "-q", "--unshallow")
+        self.assertEqual("false\n", _git(shallow, "rev-parse", "--is-shallow-repository").stdout)
+        result = self.clean()
+        self.assertTrue(result.success, result.message)
+        restored = os.path.join(parent.name, "restored")
+        _git(parent.name, "clone", "-q", result.backup_bundle, restored)
+        self.assertEqual(
+            [], [v for v in VALUES if v not in _git(restored, "log", "--all", "-p").stdout]
+        )
+
+    def test_a_shallow_clone_is_cleaned_without_a_backup_when_none_is_asked_for(self):
+        parent = tempfile.TemporaryDirectory()
+        self.addCleanup(parent.cleanup)
+        shallow = os.path.join(parent.name, "shallow")
+        _git(parent.name, "clone", "-q", "--depth", "1", pathlib.Path(self.repo).as_uri(), shallow)
+        self.repo = shallow
+        result = self.clean(no_backup=True)
+        self.assertTrue(result.success, result.message)
+        self.assertEqual("", result.backup_bundle)
+
+
+@unittest.skipIf(not HAS_GIT, "git not available")
+class NestedRepositoryBackupTest(_FlowRepoMixin, unittest.TestCase):
+    """A repository inside another git work tree (a submodule, a clone under
+    vendor/): its parent directory belongs to the outer repository, where the
+    bundle, with every secret in clear, would be an untracked file that a
+    "git add -A" commits. It goes to the temp directory, unless the outer
+    repository ignores it."""
+
+    def setUp(self):
+        self.make_flow_repo()
+        self.loaded = self.scan_and_load("full")
+        outer = tempfile.TemporaryDirectory()
+        self.addCleanup(outer.cleanup)
+        self.outer = os.path.realpath(outer.name)
+        _git(self.outer, "init", "-q")
+        self.vendor = os.path.join(self.outer, "vendor")
+        os.mkdir(self.vendor)
+        inner = os.path.join(self.vendor, "inner")
+        shutil.copytree(self.repo, inner)
+        self.repo = inner
+        self.fallback = tempfile.TemporaryDirectory()
+        self.addCleanup(self.fallback.cleanup)
+        patcher = mock.patch.object(tempfile, "gettempdir", return_value=self.fallback.name)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def clean(self):
+        return Cleaner().clean(
+            self.repo, self.loaded.secrets, tui.clean_options(self.loaded, "filter-branch", dry_run=False)
+        )
+
+    def outer_status(self):
+        return _git(self.outer, "status", "--porcelain", "--untracked-files=all").stdout
+
+    def test_a_bundle_the_outer_repository_does_not_ignore_goes_to_the_temp_directory(self):
+        result = self.clean()
+        self.assertTrue(result.success, result.message)
+        bundle = os.path.realpath(result.backup_bundle)
+        self.assertEqual(os.path.realpath(self.fallback.name), os.path.dirname(bundle))
+        self.assertRegex(os.path.basename(bundle), r"^inner-before-clean-[0-9]{8}-[0-9]{6}\.bundle$")
+        _git(self.repo, "bundle", "verify", bundle)
+        self.assertEqual(["inner"], os.listdir(self.vendor))
+        self.assertNotIn("bundle", self.outer_status())
+
+    def test_a_bundle_the_outer_repository_ignores_stays_next_to_the_repository(self):
+        with open(os.path.join(self.outer, ".gitignore"), "w") as f:
+            f.write("*.bundle\n")
+        result = self.clean()
+        self.assertTrue(result.success, result.message)
+        bundle = os.path.realpath(result.backup_bundle)
+        self.assertEqual(os.path.realpath(self.vendor), os.path.dirname(bundle))
+        _git(self.repo, "bundle", "verify", bundle)
+        self.assertNotIn("bundle", self.outer_status())  # ignored
+
+    def test_the_work_tree_that_holds_a_directory_is_found_and_only_that_one(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        outside_dir = os.path.realpath(outside.name)
+        self.assertEqual(
+            self.outer, cleaner._unignored_work_tree(os.path.realpath(self.vendor), "x.bundle")
+        )
+        # git must not find a repository above the temp directory.
+        with mock.patch.dict(
+            os.environ, {"GIT_CEILING_DIRECTORIES": os.path.dirname(outside_dir)}
+        ):
+            self.assertIsNone(cleaner._unignored_work_tree(outside_dir, "x.bundle"))
+
+
+class UnignoredWorkTreeAnswersTest(unittest.TestCase):
+    """cleaner._unignored_work_tree with the answers of git simulated: only
+    "in a work tree, and check-ignore did not say ignored" is reported."""
+
+    def run_with(self, *answers):
+        return mock.patch.object(cleaner.subprocess, "run", side_effect=list(answers))
+
+    def top(self, code=0):
+        return subprocess.CompletedProcess([], code, stdout=b"/outer\n")
+
+    def test_not_ignored_or_an_error_of_check_ignore_is_reported(self):
+        for code in (1, 128):
+            with self.subTest(exit_status=code):
+                with self.run_with(self.top(), _completed(code)):
+                    self.assertEqual("/outer", cleaner._unignored_work_tree("/outer/v", "x.bundle"))
+
+    def test_ignored_is_not_reported(self):
+        with self.run_with(self.top(), _completed(0)):
+            self.assertIsNone(cleaner._unignored_work_tree("/outer/v", "x.bundle"))
+
+    def test_not_in_a_work_tree_is_not_reported(self):
+        with self.run_with(self.top(128)) as run:
+            self.assertIsNone(cleaner._unignored_work_tree("/outer/v", "x.bundle"))
+        self.assertEqual(1, run.call_count)  # check-ignore is not run
+
+    def test_git_that_is_missing_or_times_out_is_not_reported(self):
+        for effect in (FileNotFoundError("git"), subprocess.TimeoutExpired(["git"], 30)):
+            with self.subTest(effect=type(effect).__name__):
+                with self.run_with(effect):
+                    self.assertIsNone(cleaner._unignored_work_tree("/outer/v", "x.bundle"))
+
+
+@unittest.skipIf(not HAS_GIT, "git not available")
+class EmptyRepositoryBackupTest(_FlowRepoMixin, unittest.TestCase):
+    """A repository with no commit has nothing to bundle: the backup cannot
+    be written, so the clean is refused instead of going on without one."""
+
+    def test_the_clean_is_refused_and_nothing_is_left(self):
+        self.init_repo()
+        before = self.status()
+        result = Cleaner().clean(
+            self.repo,
+            ["Secret1Value"],
+            CleanOptions(tool="filter-branch", source="history", force=True),
+        )
+        self.assertFalse(result.success)
+        self.assertTrue(
+            result.message.startswith("Cannot clean history: the backup could not be written ("),
+            result.message,
+        )
+        self.assertTrue(result.message.endswith("). Nothing was changed."), result.message)
+        self.assertEqual("", result.backup_bundle)
+        self.assertEqual([], _backup_bundles(self.repo))
+        self.assertEqual(before, self.status())
+
+
+@unittest.skipIf(not HAS_GIT, "git not available")
+class BareRepositoryTest(_FlowRepoMixin, unittest.TestCase):
+    """A bare repository (a mirror): HEAD is checked like any other (a
+    detached one is refused for filter-branch and BFG, which leave it on the
+    old commits), and the backup goes next to the git directory."""
+
+    def setUp(self):
+        self.make_flow_repo()
+        self.loaded = dataclasses.replace(self.scan_and_load("full"), source="history")
+        parent = tempfile.TemporaryDirectory()
+        self.addCleanup(parent.cleanup)
+        self.parent = parent.name
+        self.bare = os.path.join(self.parent, "mirror.git")
+        _git(self.repo, "clone", "-q", "--bare", self.repo, self.bare)
+
+    def head_is_attached(self):
+        return subprocess.run(
+            ["git", "symbolic-ref", "-q", "HEAD"], cwd=self.bare,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ).returncode == 0
+
+    def detach_head(self):
+        sha = _git(self.bare, "rev-parse", "HEAD").stdout.strip()
+        _git(self.bare, "update-ref", "--no-deref", "HEAD", sha)
+        self.assertFalse(self.head_is_attached())
+
+    def snapshot(self):
+        return (
+            _git(self.bare, "for-each-ref").stdout,
+            _git(self.bare, "rev-parse", "HEAD").stdout,
+            _git(self.bare, "log", "--all", "-p").stdout,
+            sorted(os.listdir(self.parent)),
+        )
+
+    def test_a_detached_head_is_refused_for_filter_branch_and_bfg(self):
+        self.detach_head()
+        for tool in ("filter-branch", "bfg"):
+            with self.subTest(tool=tool):
+                before = self.snapshot()
+                result = Cleaner().clean(
+                    self.bare, self.loaded.secrets, tui.clean_options(self.loaded, tool, dry_run=False)
+                )
+                self.assertFalse(result.success, result.message)
+                self.assertTrue(result.message.startswith("Cannot clean history: "), result.message)
+                self.assertIn("HEAD is detached", result.message)
+                self.assertIn(tool + " would leave it on the old commits", result.message)
+                self.assertEqual([], [v for v in VALUES if v in result.message])
+                self.assertEqual("", result.backup_bundle)
+                self.assertEqual(before, self.snapshot())
+                self.assertEqual(["mirror.git"], os.listdir(self.parent))  # no bundle either
+                self.assertFalse(self.head_is_attached())
+
+    def test_the_check_runs_for_a_bare_repository(self):
+        # Before, "if not bare" skipped it.
+        self.detach_head()
+        for tool in ("filter-branch", "bfg"):
+            with self.subTest(tool=tool):
+                with self.assertRaises(cleaner._CleanRefused):
+                    Cleaner()._check_head_attached(self.bare, tool)
+        Cleaner()._check_head_attached(self.bare, "filter-repo")  # not refused
+
+    def test_an_attached_head_is_not_refused(self):
+        self.assertTrue(self.head_is_attached())
+        for tool in ("filter-branch", "bfg", "filter-repo"):
+            with self.subTest(tool=tool):
+                Cleaner()._check_head_attached(self.bare, tool)  # does not raise
+
+    @unittest.skipIf(not HAS_FILTER_REPO, "git-filter-repo not installed")
+    def test_a_bare_repository_is_backed_up_next_to_its_git_directory(self):
+        old_log = _git(self.bare, "log", "--all", "-p").stdout
+        result = Cleaner().clean(
+            self.bare, self.loaded.secrets, tui.clean_options(self.loaded, "filter-repo", dry_run=False)
+        )
+        self.assertTrue(result.success, result.message)
+        bundle = os.path.realpath(result.backup_bundle)
+        self.assertEqual(os.path.realpath(self.parent), os.path.dirname(bundle))
+        self.assertRegex(
+            os.path.basename(bundle), r"^mirror\.git-before-clean-[0-9]{8}-[0-9]{6}\.bundle$"
+        )
+        self.assertEqual(["mirror.git", os.path.basename(bundle)], sorted(os.listdir(self.parent)))
+        if POSIX_MODES:
+            self.assertEqual(0o600, stat.S_IMODE(os.stat(bundle).st_mode))
+        log = _git(self.bare, "log", "--all", "-p").stdout
+        self.assertEqual([], [v for v in VALUES if v in log])
+        restored = os.path.join(self.parent, "restored")
+        _git(self.parent, "clone", "-q", bundle, restored)
+        restored_log = _git(restored, "log", "--all", "-p").stdout
+        self.assertEqual([], [v for v in VALUES if v in old_log and v not in restored_log])
+        self.assertTrue([v for v in VALUES if v in restored_log])
+
+
 class BfgCallTest(unittest.TestCase):
     """_clean_with_bfg: --no-blob-protection on a confirmed clean, the
-    replacement file in the clean's temp directory, java runs the bfg.jar
-    has_bfg looked at, and the .git.bfg-report BFG writes into the work tree
-    is removed unless it was there before. BFG is not installed here: the
-    call is simulated."""
+    replacement file in the clean's temp directory, BFG started the way
+    has_bfg found it ("bfg", else "java -jar bfg.jar": the one that works is
+    the one that runs, never a first try of "bfg" that may not exist), and the
+    .git.bfg-report BFG writes into the work tree is removed unless it was
+    there before. BFG is not installed here: the calls are simulated, the
+    "--version" checks too."""
 
     def setUp(self):
         work = tempfile.TemporaryDirectory()
@@ -868,14 +1383,20 @@ class BfgCallTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.tmp_dir = tmp.name
-        self.calls = []
+        self.checks = []  # the "--version" commands run to find BFG
+        self.calls = []  # the BFG runs: (command, cwd)
         self.replacements = None
 
-    def run_bfg(self, bfg_missing=False):
+    def run_bfg(self, missing=(), broken=()):
+        """_clean_with_bfg with these programs not installed (FileNotFoundError)
+        or installed but exiting with status 1 on --version."""
         def fake_run(cmd, **kwargs):
+            if cmd[-1] == "--version":
+                self.checks.append(list(cmd))
+                if cmd[0] in missing:
+                    raise FileNotFoundError(cmd[0])
+                return subprocess.CompletedProcess(cmd, 1 if cmd[0] in broken else 0)
             self.calls.append((list(cmd), kwargs.get("cwd")))
-            if bfg_missing and cmd[0] == "bfg":
-                raise FileNotFoundError(cmd[0])
             with open(cmd[cmd.index("--replace-text") + 1], encoding="utf-8") as f:
                 self.replacements = f.read()
             os.makedirs(os.path.join(self.work_dir, ".git.bfg-report", "2026-12-18"), exist_ok=True)
@@ -896,15 +1417,45 @@ class BfgCallTest(unittest.TestCase):
             [(["bfg", "--replace-text", replacements, "--no-blob-protection", self.work_dir], self.work_dir)],
             self.calls,
         )
+        self.assertEqual([["bfg", "--version"]], self.checks)
         self.assertEqual("Secret1Value\nSecret22Value\n", self.replacements)
         self.assertFalse(os.path.lexists(os.path.join(self.work_dir, ".git.bfg-report")))
 
-    def test_java_runs_the_jar_has_bfg_looked_at(self):
-        self.run_bfg(bfg_missing=True)
-        self.assertEqual(2, len(self.calls))
-        self.assertEqual(["java", "-jar", cleaner._BFG_JAR], self.calls[1][0][:3])
-        self.assertEqual(self.work_dir, self.calls[1][1])
+    def test_java_runs_the_jar_when_only_the_jar_is_there(self):
+        # No bfg command: java -jar bfg.jar runs, at once, with the same
+        # arguments. The old code ran bfg first and fell back to the jar only
+        # when bfg was not found.
+        self.run_bfg(missing=("bfg",))
+        replacements = os.path.join(self.tmp_dir, "bfg-replacements.txt")
+        self.assertEqual(
+            [
+                (
+                    [
+                        "java", "-jar", cleaner._BFG_JAR,
+                        "--replace-text", replacements, "--no-blob-protection", self.work_dir,
+                    ],
+                    self.work_dir,
+                )
+            ],
+            self.calls,
+        )
+        self.assertEqual(
+            [["bfg", "--version"], ["java", "-jar", cleaner._BFG_JAR, "--version"]], self.checks
+        )
         self.assertFalse(os.path.lexists(os.path.join(self.work_dir, ".git.bfg-report")))
+
+    def test_a_bfg_that_fails_its_version_check_is_not_run(self):
+        self.run_bfg(broken=("bfg",))
+        self.assertEqual(["java", "-jar", cleaner._BFG_JAR], self.calls[0][0][:3])
+        self.assertEqual(1, len(self.calls))
+
+    def test_neither_bfg_nor_the_jar_runs_nothing(self):
+        with self.assertRaises(FileNotFoundError) as raised:
+            self.run_bfg(missing=("bfg", "java"))
+        self.assertIn("BFG was not found", str(raised.exception))
+        self.assertEqual([], self.calls)
+        self.assertEqual([], os.listdir(self.tmp_dir))  # no replacement file written
+        self.assertEqual([], os.listdir(self.work_dir))
 
     def test_a_report_that_was_there_before_is_kept(self):
         os.mkdir(os.path.join(self.work_dir, ".git.bfg-report"))
@@ -913,6 +1464,8 @@ class BfgCallTest(unittest.TestCase):
 
     def test_the_report_is_removed_when_bfg_fails(self):
         def failing_run(cmd, **kwargs):
+            if cmd[-1] == "--version":
+                return subprocess.CompletedProcess(cmd, 0)
             os.makedirs(os.path.join(self.work_dir, ".git.bfg-report"))
             raise subprocess.CalledProcessError(1, cmd)
 
@@ -961,6 +1514,8 @@ class HistoryToolCallTest(unittest.TestCase):
             answer = self.fake_rev_parse(cmd)
             if answer is not None:
                 return answer
+            if cmd[-1] == "--version":  # BFG is found first: not a run of the tool
+                return subprocess.CompletedProcess(cmd, 0)
             calls.append((list(cmd), kwargs))
             return subprocess.CompletedProcess(cmd, 0)
 
@@ -1067,16 +1622,19 @@ class HistoryToolCallTest(unittest.TestCase):
         calls = []
 
         def fake_run(cmd, **kwargs):
-            calls.append((list(cmd), kwargs))
-            if cmd[0] == "bfg":
+            if cmd[0] == "bfg":  # the version check: no bfg command
                 raise FileNotFoundError(cmd[0])
+            if cmd[-1] == "--version":
+                return subprocess.CompletedProcess(cmd, 0)
+            calls.append((list(cmd), kwargs))
             return subprocess.CompletedProcess(cmd, 0)
 
         with mock.patch.object(cleaner.subprocess, "run", side_effect=fake_run):
             Cleaner()._clean_with_bfg(
                 self.work_dir, ["Secret1Value"], CleanOptions(force=True), self.tmp_dir
             )
-        self.assertEqual(["bfg", "java"], [cmd[0] for cmd, _ in calls])
+        # Only java runs: bfg is not tried first.
+        self.assertEqual([["java", "-jar", cleaner._BFG_JAR]], [cmd[:3] for cmd, _ in calls])
         self.assert_no_time_limit(calls)
 
 

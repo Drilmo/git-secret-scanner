@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -26,6 +27,10 @@ class CleanOptions:
     current files, so the last commit still holds the secrets and must be
     cleaned too. The uncommitted-changes check of Cleaner.clean is made
     whether or not force is set.
+
+    no_backup: do not write the backup bundle (git bundle of the whole
+    repository, outside it) that Cleaner.clean otherwise writes before it
+    rewrites history. Without a bundle nothing brings the old history back.
     """
     tool: str = "auto"
     source: str = "both"
@@ -38,7 +43,14 @@ class CleanOptions:
 
 @dataclasses.dataclass
 class CleanResult:
-    """Result of a cleaning operation."""
+    """Result of a cleaning operation.
+
+    backup_bundle is the path of the git bundle written before history was
+    rewritten, "" when none was (dry run, source "current", no_backup, or a
+    clean refused before the backup). It is set as soon as the bundle exists,
+    so also on a clean that failed afterwards. The file holds the old
+    history, secrets included.
+    """
     tool: str = ""
     source: str = ""
     secrets_removed: int = 0
@@ -46,7 +58,7 @@ class CleanResult:
     files_modified: int = 0
     success: bool = False
     message: str = ""
-    backup_branch: str = ""
+    backup_bundle: str = ""
     dry_run: bool = False
     preview_secrets: Optional[List[str]] = None
 
@@ -95,12 +107,22 @@ def _default_bfg_jar() -> str:
 _BFG_JAR = _default_bfg_jar()
 
 
+def _bfg_command() -> Optional[List[str]]:
+    """The command that starts BFG, without its arguments: ["bfg"] when
+    "bfg --version" exits with status 0, else ["java", "-jar", <bfg.jar>] when
+    "java -jar bfg.jar --version" does, else None. The one place that decides,
+    for has_bfg and for the clean: the clean runs what was found, not the
+    first command that happens to exist."""
+    for command in (["bfg"], ["java", "-jar", _BFG_JAR]):
+        if _command_succeeds(command + ["--version"]):
+            return command
+    return None
+
+
 def has_bfg() -> bool:
     """Check if BFG is available: "bfg --version", or else
-    "java -jar bfg.jar --version", exits with status 0."""
-    return _command_succeeds(["bfg", "--version"]) or _command_succeeds(
-        ["java", "-jar", _BFG_JAR, "--version"]
-    )
+    "java -jar bfg.jar --version", exits with status 0 (_bfg_command)."""
+    return _bfg_command() is not None
 
 
 def get_available_tools() -> Dict[str, bool]:
@@ -173,7 +195,12 @@ def _add_file(file_paths: List[str], file_map: Dict[str, int], fp) -> None:
 
 class _CleanRefused(Exception):
     """A check made before history is rewritten failed. Nothing was changed:
-    no backup branch, no temp directory, no tool run."""
+    no backup bundle, no temp directory, no tool run."""
+
+
+class _BackupFailed(Exception):
+    """The backup bundle could not be written, in either place. Nothing was
+    changed and no partial file is left; str() is the reason."""
 
 
 def _run_git(cwd: str, *args: str, timeout: int = 30) -> bytes:
@@ -208,6 +235,103 @@ def _ref_snapshot(cwd: str) -> Optional[bytes]:
     except (subprocess.SubprocessError, OSError):
         return None
     return refs + b"HEAD " + head
+
+
+def _inside(path: str, directory: str) -> bool:
+    """True when path is directory or something below it (both real paths)."""
+    try:
+        return os.path.commonpath([path, directory]) == directory
+    except ValueError:  # another drive (Windows)
+        return False
+
+
+def _unignored_work_tree(directory: str, name: str) -> Optional[str]:
+    """The top level of the git work tree that directory (a real path) is in,
+    when a file called name there would not be ignored: a bundle written there
+    would sit in that repository as an untracked file, and a "git add -A"
+    would commit every secret in clear. None when directory is not in a work
+    tree (a bare repository is not one), when git ignores the name (git
+    check-ignore exits with status 0), or when git is missing or times out
+    (the bundle could not be written then either). Any other answer of
+    check-ignore counts as "not ignored": the bundle goes elsewhere."""
+    try:
+        top = subprocess.run(
+            ["git", "-C", directory, "rev-parse", "--show-toplevel"],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+        )
+        if top.returncode != 0:
+            return None
+        ignored = subprocess.run(
+            ["git", "-C", directory, "check-ignore", "-q", "--", os.path.join(directory, name)],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return None
+    if ignored.returncode == 0:
+        return None
+    return os.fsdecode(top.stdout).strip()
+
+
+# How many backups of one repository may be written within the same second
+# (name, name-2, name-3, ...) before giving up on a directory.
+_MAX_BUNDLE_NAMES = 1000
+
+
+def _create_bundle(
+    work_dir: str,
+    directory: str,
+    base: str,
+    stamp: str,
+    off_limits: Tuple[str, ...],
+) -> str:
+    """Write "<base>-before-clean-<stamp>.bundle" in directory (with "-2",
+    "-3", ... added to the name while it is taken: an existing file is never
+    overwritten) and return its path. The bundle is "git bundle create - --all"
+    run in work_dir, on a file this function creates itself, with
+    O_CREAT | O_EXCL and mode 0600: the file never exists with other
+    permissions, not even while git writes it (git bundle create <path> makes
+    a lock file with the default mode, then renames it), it is never someone
+    else's file or symbolic link, and git leaves no .lock file in the
+    directory. "git bundle verify" must then pass.
+
+    Raises OSError or SubprocessError (git failed, an empty repository has no
+    bundle), with no partial file left, also on Ctrl-C and SystemExit. The
+    directory must not be, or be inside, one of off_limits (the work tree and
+    the git directory, real paths): a bundle there would be in the repository,
+    which the rewrite resets, and could be committed with its secrets.
+    """
+    directory = os.path.realpath(directory)
+    for forbidden in off_limits:
+        if _inside(directory, forbidden):
+            raise OSError(f"{directory} is inside the repository {forbidden}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    for attempt in range(1, _MAX_BUNDLE_NAMES + 1):
+        suffix = "" if attempt == 1 else f"-{attempt}"
+        path = os.path.join(directory, f"{base}-before-clean-{stamp}{suffix}.bundle")
+        try:
+            fd = os.open(path, flags, 0o600)
+        except FileExistsError:
+            continue
+        break
+    else:
+        raise OSError(f"{directory} already holds {_MAX_BUNDLE_NAMES} backups of {base} from {stamp}")
+    try:
+        with os.fdopen(fd, "wb") as out:
+            subprocess.run(
+                ["git", "bundle", "create", "-q", "-", "--all"],
+                cwd=work_dir, stdout=out, stderr=subprocess.PIPE, check=True,
+            )
+        subprocess.run(
+            ["git", "bundle", "verify", "-q", path],
+            cwd=work_dir, capture_output=True, check=True,
+        )
+    except BaseException:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        raise
+    return path
 
 
 def _exit_on_signal(signum, frame) -> None:
@@ -422,18 +546,39 @@ class Cleaner:
         """Clean secrets from git history and/or current files.
 
         Source "history" or "both" rewrites history. Before anything is
-        touched (no backup branch, no temp directory, no tool run), the
+        touched (no backup bundle, no temp directory, no tool run), the
         clean is refused, with success False and a message, when: repo_path
         is not in a git repository; a rebase, git am, merge, cherry-pick,
         revert or bisect is in progress; the repository has other
         worktrees; it has stash entries (the reflog expiry would lose
         them); HEAD is detached and the tool is not git-filter-repo (the
-        others leave HEAD on the old commits; a bare repository has no such
-        check); a tracked file is marked assume-unchanged or skip-worktree
-        (git status hides its changes); or a tracked file has staged or
-        unstaged changes and is not one of the current files this clean
-        rewrites (opts.file_paths for "both", none for "history").
-        Untracked and ignored files are not looked at.
+        others leave HEAD on the old commits; a bare repository too); a
+        tracked file is marked assume-unchanged or skip-worktree (git status
+        hides its changes); or a tracked file has staged or unstaged changes
+        and is not one of the current files this clean rewrites
+        (opts.file_paths for "both", none for "history"). Untracked and
+        ignored files are not looked at.
+
+        Once those checks passed, and unless opts.no_backup is set, a backup
+        is written before anything is changed: a git bundle of the whole
+        repository ("git bundle create --all", then "git bundle verify"),
+        outside it, in the parent directory of the top level of the work tree
+        (of the git directory for a bare repository), or in the temp
+        directory when it cannot be written there, or when that parent is
+        inside another git work tree that does not ignore the bundle
+        (a submodule: it would sit there untracked), named
+        "<directory name>-before-clean-<YYYYmmdd-HHMMSS>.bundle" (never
+        overwriting a file: "-2", "-3" ... is added), with mode 0600, and
+        its path is result.backup_bundle. It holds the old history, secrets
+        included: "git clone <bundle> <folder>" brings it back, and the file
+        must be kept private and deleted once the clean is checked. When it
+        cannot be written, nothing is changed: success False, the message
+        says that the backup could not be written; so for a shallow clone,
+        whose bundle could not be cloned back (git fetch --unshallow first,
+        or opts.no_backup). It is not written for a
+        dry run, nor for source "current" (history is not rewritten). The
+        tools rewrite every branch and tag, so a backup branch inside the
+        repository would be rewritten too: none is created.
 
         The uncommitted content of the listed files is kept in memory and
         put back after the rewrite, also on failure, Ctrl-C, SIGHUP and
@@ -456,10 +601,6 @@ class Cleaner:
         read again: a secret left in one fails the clean (the message names
         files, never values). Neither reflog expire nor gc runs without a
         history rewrite.
-
-        The backup branch is created before the rewrite and is rewritten
-        with every other ref: it is no restore point once history was
-        rewritten.
 
         Source "current" only rewrites the current files (opts.file_paths,
         or every tracked file when it is empty) and checks them: none of
@@ -514,8 +655,9 @@ class Cleaner:
                 self._check_no_operation_in_progress(work_dir)
                 self._check_single_worktree(work_dir)
                 self._check_no_stash(work_dir)
+                # A bare repository too: its HEAD is detached as well.
+                self._check_head_attached(work_dir, tool)
                 if not bare:
-                    self._check_head_attached(work_dir, tool)
                     # Source "history" rewrites no current file: no dirty
                     # tracked file is allowed, its change would be discarded.
                     saved = self._check_uncommitted(
@@ -525,22 +667,17 @@ class Cleaner:
                 result.message = str(e)  # success stays False; nothing was touched
                 return result
 
-        if not opts.no_backup:
-            pid = os.getpid()
-            backup_name = f"backup-before-clean-{pid}"
-            try:
-                subprocess.run(
-                    ["git", "branch", backup_name],
-                    cwd=repo_path,
-                    capture_output=True,
-                    check=True,
-                    timeout=30,
-                )
-                result.backup_branch = backup_name
-            except subprocess.SubprocessError as e:
-                result.success = False
-                result.message = f"Failed to create backup branch: {e}"
-                return result
+            # After every refusal, before anything is changed (the copy of the
+            # uncommitted content, the reset, the tool).
+            if not opts.no_backup:
+                try:
+                    result.backup_bundle = self._write_backup(work_dir)
+                except _BackupFailed as e:
+                    result.message = (
+                        f"Cannot clean history: the backup could not be written ({e}). "
+                        "Nothing was changed."
+                    )
+                    return result
 
         if rewrite_history:
             error = self._rewrite_history(
@@ -594,6 +731,61 @@ class Cleaner:
         result.message = f"Successfully cleaned {len(secrets)} secrets from {opts.source}"
 
         return result
+
+    def _write_backup(self, work_dir: str) -> str:
+        """Write the backup bundle of the repository whose top level (or git
+        directory, when bare) is work_dir, and return its path: in the parent
+        directory, else in the temp directory (_create_bundle). Raises
+        _BackupFailed, with the reasons of both places, when neither works:
+        no partial file is then left. The name is the same in both places.
+
+        The parent directory is not used when it is inside another git work
+        tree (a submodule, a repository cloned inside another one) that does
+        not ignore the bundle: it would sit there untracked, with every
+        secret in clear, until a "git add -A". The temp directory is then
+        used. A shallow clone is refused: its bundle passes "git bundle
+        verify", but "git clone <bundle>" cannot restore it."""
+        try:
+            git_dir = os.path.realpath(
+                os.fsdecode(_run_git(work_dir, "rev-parse", "--absolute-git-dir").rstrip(b"\n"))
+            )
+            # git before 2.15 does not know the option and prints it back:
+            # not "true", the same as a complete repository.
+            shallow = _run_git(work_dir, "rev-parse", "--is-shallow-repository").strip()
+        except (subprocess.SubprocessError, OSError) as e:
+            raise _BackupFailed(_failure_text(e).rstrip(".")) from e
+        if shallow == b"true":
+            raise _BackupFailed(
+                "the repository is a shallow clone: its bundle could not be cloned "
+                "back; run git fetch --unshallow first"
+            )
+        off_limits = (work_dir, git_dir)
+        base = os.path.basename(work_dir.rstrip(os.sep)) or "repository"
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        reasons: List[str] = []
+        parent = os.path.dirname(work_dir)
+        # SIGHUP and SIGTERM end the program without running finally blocks:
+        # _create_bundle must be able to remove its partial file.
+        with _termination_raises_system_exit():
+            for directory, in_parent in ((parent, True), (tempfile.gettempdir(), False)):
+                try:
+                    if in_parent:
+                        outer = _unignored_work_tree(
+                            os.path.realpath(directory),
+                            f"{base}-before-clean-{stamp}.bundle",
+                        )
+                        if outer:
+                            reasons.append(
+                                f"{directory} is inside the git repository {outer}, "
+                                "which does not ignore the bundle"
+                            )
+                            continue
+                    return _create_bundle(work_dir, directory, base, stamp, off_limits)
+                except (subprocess.SubprocessError, OSError) as e:
+                    reason = _failure_text(e).rstrip(".")
+                    if reason not in reasons:
+                        reasons.append(reason)
+        raise _BackupFailed("; ".join(reasons))
 
     def _expire_old_commits(self, work_dir: str) -> str:
         """Expire the reflog, then drop the unreachable objects: the old
@@ -1120,11 +1312,19 @@ class Cleaner:
         opts: CleanOptions,
         tmp_dir: str,
     ) -> None:
-        """Clean using BFG, its replacement file in tmp_dir. force gives
-        --no-blob-protection (see CleanOptions). BFG writes its report to
-        <git dir>.bfg-report, which for a work tree is
-        <work_dir>/.git.bfg-report, inside it: removed afterwards, also on
-        failure, unless it was already there."""
+        """Clean using BFG, its replacement file in tmp_dir. BFG is started
+        the way _bfg_command found it: "bfg" when it works, else
+        "java -jar bfg.jar"; neither raises FileNotFoundError before anything
+        is run (the clean then fails like a failing tool, see
+        _rewrite_history). force gives --no-blob-protection (see
+        CleanOptions). BFG writes its report to <git dir>.bfg-report, which
+        for a work tree is <work_dir>/.git.bfg-report, inside it: removed
+        afterwards, also on failure, unless it was already there."""
+        command = _bfg_command()
+        if command is None:
+            raise FileNotFoundError(
+                f'BFG was not found: neither "bfg --version" nor "java -jar {_BFG_JAR} --version" works'
+            )
         path = os.path.join(tmp_dir, "bfg-replacements.txt")
         with open(path, "w", encoding="utf-8", newline="\n") as f:
             for secret in secrets:
@@ -1138,17 +1338,9 @@ class Cleaner:
         report = os.path.join(work_dir, ".git.bfg-report")
         report_existed = os.path.lexists(report)
         try:
-            try:
-                subprocess.run(
-                    ["bfg", *args], cwd=work_dir, check=True, timeout=_NO_TIME_LIMIT
-                )
-            except FileNotFoundError:
-                subprocess.run(
-                    ["java", "-jar", _BFG_JAR, *args],
-                    cwd=work_dir,
-                    check=True,
-                    timeout=_NO_TIME_LIMIT,
-                )
+            subprocess.run(
+                [*command, *args], cwd=work_dir, check=True, timeout=_NO_TIME_LIMIT
+            )
         finally:
             if not report_existed:
                 shutil.rmtree(report, ignore_errors=True)
