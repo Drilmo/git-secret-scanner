@@ -26,6 +26,7 @@ class IgnoredValuesTest(unittest.TestCase):
         cfg = default_config()
         for value in [
             "MyDefault2024",
+            "MyTest2024!",
             "Example!2024",
             "Passxxx99",
             "Sup3rS3cret!",
@@ -41,6 +42,9 @@ class IgnoredValuesTest(unittest.TestCase):
             "changeme",
             "CHANGEME",
             "example",
+            "test",
+            "dummy",
+            "fake",
             "xxx",
             "XXXXXXXX",
             "-----",
