@@ -411,7 +411,7 @@ def _clean_workflow() -> None:
         try:
             loaded = load_scan_file(scan_file)
         except ValueError as e:
-            print(error(f"Scan file not understood: {e}"))
+            print(error(f"Cannot clean: {e}"))
             input("Press Enter to continue...")
             return
 
@@ -420,7 +420,7 @@ def _clean_workflow() -> None:
             input("Press Enter to continue...")
             return
 
-        print(muted(f"{len(loaded.secrets)} secrets to clean (source: {loaded.source})"))
+        print(muted(f"{len(loaded.secrets)} secret(s) to clean (source: {loaded.source})"))
         print()
 
         repo_path = prompt("Repository path", default=".")

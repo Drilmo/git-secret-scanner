@@ -446,7 +446,9 @@ class Cleaner:
                 try:
                     item = json.loads(line)
                 except json.JSONDecodeError as e:
-                    raise ValueError(f"{path}, line {number}: not JSON ({e})") from e
+                    raise ValueError(
+                        f"{path} was not understood: line {number} is not JSON ({e})"
+                    ) from e
                 if not isinstance(item, dict) or "value" not in item:
                     continue
                 entries += 1
@@ -498,11 +500,11 @@ class Cleaner:
         with open(path, "r", encoding="utf-8") as f:
             text = f.read()
         if not text.strip():
-            raise ValueError(f"{path} is empty: it is not a scan result")
+            raise ValueError(f"{path} was not understood: it is empty")
         try:
             data = json.loads(text)
         except json.JSONDecodeError as e:
-            raise ValueError(f"{path} is not JSON ({e})") from e
+            raise ValueError(f"{path} was not understood: it is not JSON ({e})") from e
 
         values: List[str] = []
         file_paths: List[str] = []
@@ -510,8 +512,10 @@ class Cleaner:
         sources = set()
         listed = 0  # secrets (scan format) or entries (flat format)
         entries = 0  # value entries among them
+        kind = "entries"
 
         if isinstance(data, dict) and isinstance(data.get("secrets"), list):
+            kind = "secrets"
             branch = data.get("branch")
             if isinstance(branch, str) and branch.endswith(_BOTH_SOURCES_BRANCH_SUFFIX):
                 sources.add("current")
@@ -560,7 +564,7 @@ class Cleaner:
 
         if listed and not entries:
             raise ValueError(
-                f"{path} was not understood: it lists {listed} entries but "
+                f"{path} was not understood: it lists {listed} {kind} but "
                 'none holds a "value"'
             )
 

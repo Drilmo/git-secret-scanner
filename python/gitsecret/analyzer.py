@@ -98,8 +98,13 @@ class Analyzer:
         with open(input_path, 'r', encoding='utf-8') as f:
             text = f.read()
         if not text.strip():
-            raise ValueError(f"{input_path} is empty: it is not a scan result")
-        data = json.loads(text)
+            raise ValueError(f"{input_path} was not understood: it is empty")
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as e:
+            raise ValueError(
+                f"{input_path} was not understood: it is not JSON ({e})"
+            ) from e
 
         if isinstance(data, dict) and isinstance(data.get('secrets'), list):
             return self._analyze_scan_result(data)

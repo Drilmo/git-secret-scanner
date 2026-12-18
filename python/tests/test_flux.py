@@ -191,8 +191,9 @@ class _FlowRepoMixin(_TempRepoMixin):
         _git(self.repo, "commit", "-q", "-m", message)
 
     def clean_with_filter_repo(self, loaded):
-        """Clean like the Clean menu, with git-filter-repo, then check that
-        no value is left in history, in the files, or for a new scan."""
+        """Clean with Cleaner.clean and git-filter-repo, like the Clean menu
+        but with force=True (see below), then check that no value is left in
+        history, in the files, or for a new scan."""
         # force: filter-repo refuses to rewrite a repository that is not a
         # fresh clone, and the test repository is not one.
         result = Cleaner().clean(
@@ -490,9 +491,9 @@ class AnalyzeJsonTest(_TempFileMixin, unittest.TestCase):
                 )
 
     def test_rejects_a_file_that_is_not_a_scan_result(self):
-        for text in ('{"foo": 1}', '"secrets"', "", "   "):
+        for text in ('{"foo": 1}', '"secrets"', "", "   ", "{not json"):
             with self.subTest(text=text):
-                with self.assertRaises(ValueError):
+                with self.assertRaisesRegex(ValueError, "not understood"):
                     self.analyze(text)
 
 
@@ -560,7 +561,7 @@ class LoadSecretsFromJsonTest(_TempFileMixin, unittest.TestCase):
         )
         for text in texts:
             with self.subTest(text=text):
-                with self.assertRaises(ValueError):
+                with self.assertRaisesRegex(ValueError, "not understood"):
                     self.load(text)
 
 
