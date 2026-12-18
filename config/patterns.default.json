@@ -33,8 +33,8 @@
 
   "keywords": [
     {
-      "name": "***REMOVED***",
-      "patterns": ["***REMOVED***", "passwd", "pwd"],
+      "name": "password",
+      "patterns": ["password", "passwd", "pwd"],
       "description": "Mots de passe"
     },
     {
@@ -69,7 +69,7 @@
     },
     {
       "name": "database",
-      "patterns": ["db_***REMOVED***", "db_pass", "database_***REMOVED***", "mysql_pwd", "postgres_***REMOVED***"],
+      "patterns": ["db_password", "db_pass", "database_password", "mysql_pwd", "postgres_password"],
       "description": "Mots de passe de base de données"
     },
     {
