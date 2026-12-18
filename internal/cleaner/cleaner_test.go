@@ -89,6 +89,9 @@ func newTestRepo(t *testing.T) string {
 	needProgram(t, "git")
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	// git reads the global ignore file $XDG_CONFIG_HOME/git/ignore (else
+	// ~/.config/git/ignore) even with GIT_CONFIG_GLOBAL=/dev/null.
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	for _, k := range gitLocalEnvVars {
 		if _, ok := os.LookupEnv(k); ok {
 			t.Setenv(k, "")
@@ -163,8 +166,7 @@ func assertNotInHistory(t *testing.T, repo string, values ...string) {
 }
 
 // assertRefused fails unless res is a refusal that names every one of want,
-// and repo is still as before (refs, so no backup branch, HEAD, status and
-// files).
+// and repo is still as before (refs, HEAD, status and files).
 func assertRefused(t *testing.T, repo, before string, res *CleanResult, err error, want ...string) {
 	t.Helper()
 	if err != nil {
@@ -255,7 +257,7 @@ func TestCleanRefusesUncommittedChanges(t *testing.T) {
 			if strings.Contains(res.Message, "secrets.json") {
 				t.Errorf("message names an untracked file: %q", res.Message)
 			}
-			// Same refs (no backup branch), HEAD, status and files.
+			// Same refs, HEAD, status and files.
 			if after := snapshot(t, repo); after != before {
 				t.Errorf("Clean changed the repository:\nbefore:\n%s\nafter:\n%s", before, after)
 			}
@@ -444,14 +446,12 @@ func TestCleanReportsAPartlyRewrittenHistory(t *testing.T) {
 
 	// A tool that rewrites the branch and removes origin, as
 	// git-filter-repo does, then fails.
-	saved := historyTool
-	t.Cleanup(func() { historyTool = saved })
-	historyTool = func(c *Cleaner, repoPath, tool string, secrets, patterns []string, opts CleanOptions) (*CleanResult, error) {
+	fakeHistoryTool(t, func(c *Cleaner, repoPath, tool string, secrets, patterns []string, opts CleanOptions) (*CleanResult, error) {
 		writeFile(t, repoPath, ".env", "DB_PASSWORD=***REMOVED***\n")
 		runGit(t, repoPath, "commit", "-q", "-a", "-m", "rewritten")
 		runGit(t, repoPath, "remote", "remove", "origin")
 		return &CleanResult{Message: "fake-tool failed: exit status 1"}, nil
-	}
+	})
 
 	res, err := New().Clean(repo, testSecrets, CleanOptions{
 		Tool:      "filter-repo",
@@ -654,7 +654,7 @@ func TestCleanRefusesAMergeInProgress(t *testing.T) {
 	assertRefused(t, repo, before, res, err, "unresolved conflicts", "web/.env")
 }
 
-func TestCleanCreatesNoBackupBranchWhenItCannotSetChangesAside(t *testing.T) {
+func TestCleanLeavesNoBackupWhenItCannotSetChangesAside(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlinks")
 	}
@@ -667,14 +667,20 @@ func TestCleanCreatesNoBackupBranchWhenItCannotSetChangesAside(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := snapshot(t, repo)
+	backups := t.TempDir()
+	// The tool is probed first: it does not need to be installed here.
+	fakeToolsInstalled(t)
 
 	res, err := New().Clean(repo, testSecrets, CleanOptions{
 		Tool:      "filter-repo",
 		Source:    "both",
 		FilePaths: listed(".env", "web/.env"),
 		Force:     true,
+		BackupDir: backups,
 	})
 	assertRefused(t, repo, before, res, err, "Cannot set aside", "web/.env is not a regular file")
+	// The bundle written first is deleted: nothing was changed.
+	assertNoBundle(t, backups)
 }
 
 func TestCleanBareMirror(t *testing.T) {
@@ -710,7 +716,7 @@ func TestCleanBFGOnBareMirror(t *testing.T) {
 	// run does. BFG is not needed: what is tested is what Clean does around
 	// it (no git reset --hard without a work tree).
 	dir := t.TempDir()
-	script := "#!/bin/sh\nfor a; do repo=$a; done\nexec git -C \"$repo\" update-ref refs/heads/rewritten HEAD\n"
+	script := "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\nfor a; do repo=$a; done\nexec git -C \"$repo\" update-ref refs/heads/rewritten HEAD\n"
 	if err := os.WriteFile(filepath.Join(dir, "bfg"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -850,12 +856,15 @@ func TestToolChecksUseExitCode(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell scripts as fake programs")
 	}
+	// No bfg.jar in the current folder: java is not tried (TestBFGCommand
+	// covers a java that fails).
+	chdir(t, t.TempDir())
 	fakePrograms(t, 1, "git", "bfg", "java")
 	if HasFilterRepo() {
 		t.Error("HasFilterRepo is true when git filter-repo --version exits 1")
 	}
 	if HasBFG() {
-		t.Error("HasBFG is true when bfg and java exit 1")
+		t.Error("HasBFG is true when bfg exits 1 and there is no bfg.jar")
 	}
 	fakePrograms(t, 0, "git", "bfg")
 	if !HasFilterRepo() {

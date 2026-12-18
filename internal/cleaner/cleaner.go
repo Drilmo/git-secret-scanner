@@ -24,8 +24,14 @@ type CleanOptions struct {
 	DryRun    bool
 	// Force lets git-filter-repo rewrite a repository that is not a fresh
 	// clone (--force). The TUI sets it once the user has confirmed.
-	Force      bool
-	NoBackup   bool
+	Force bool
+	// NoBackup skips the backup that a history rewrite writes first: a git
+	// bundle of every ref, outside the repository.
+	NoBackup bool
+	// BackupDir is the folder of that bundle. By default, it is the folder
+	// that holds the repository (above the main work tree), or the temp
+	// folder when that one is not writable.
+	BackupDir  string
 	OnProgress func(step, total int, message string)
 }
 
@@ -38,7 +44,10 @@ type CleanResult struct {
 	FilesModified  int // Number of current files modified
 	Success        bool
 	Message        string
-	BackupBranch   string
+	// BackupBundle is the git bundle of every ref, outside the repository,
+	// written before the history was rewritten. It still holds the secrets.
+	// It is "" with NoBackup, and when nothing was rewritten.
+	BackupBundle   string
 	DryRun         bool
 	PreviewSecrets []string // First few secrets (masked) for preview
 	// OriginURL is the URL of the "origin" remote when the history rewrite
@@ -62,13 +71,36 @@ func HasFilterRepo() bool {
 
 // HasBFG checks if BFG is installed
 func HasBFG() bool {
-	cmd := exec.Command("bfg", "--version")
-	if cmd.Run() == nil {
-		return true
+	_, _, problem := bfgCommand()
+	return problem == ""
+}
+
+// bfgJar is the BFG jar that is run with java when there is no bfg command.
+const bfgJar = "bfg.jar"
+
+// bfgCommand returns the command that runs BFG: bfg when it runs, else java
+// -jar with the absolute path of bfg.jar in the current folder, since the
+// clean runs BFG in the repository's folder. When neither runs, problem says
+// why and what to do; it is "" otherwise.
+func bfgCommand() (name string, args []string, problem string) {
+	if exec.Command("bfg", "--version").Run() == nil {
+		return "bfg", nil, ""
 	}
-	// Try java -jar bfg.jar
-	cmd = exec.Command("java", "-jar", "bfg.jar", "--version")
-	return cmd.Run() == nil
+	jar, err := filepath.Abs(bfgJar)
+	if err != nil {
+		return "", nil, fmt.Sprintf("BFG was not found: %v", err)
+	}
+	if info, err := os.Stat(jar); err != nil || !info.Mode().IsRegular() {
+		return "", nil, fmt.Sprintf("BFG was not found: install it (brew install bfg), or put bfg.jar in %s, the folder gitsecret was started from.", filepath.Dir(jar))
+	}
+	if out, err := exec.Command("java", "-jar", jar, "--version").CombinedOutput(); err != nil {
+		msg := fmt.Sprintf("%s is there, but java -jar %s --version failed: %v", jar, bfgJar, err)
+		if tail := outputTail(string(out), 3); tail != "" {
+			msg += "\n" + tail
+		}
+		return "", nil, msg + "\nInstall Java 8 or later (java on PATH), or install bfg (brew install bfg)."
+	}
+	return "java", []string{"-jar", jar}, ""
 }
 
 // GetAvailableTools returns list of available cleaning tools
@@ -236,6 +268,9 @@ func (c *Cleaner) Clean(repoPath string, secrets []string, opts CleanOptions) (*
 			result.Message = fmt.Sprintf("Successfully cleaned %d secrets in %d files + git history using %s", len(secrets), filesModified, tool)
 		}
 	}
+	if result.BackupBundle != "" {
+		result.Message += "\n" + BackupAdvice(result.BackupBundle)
+	}
 
 	return result, nil
 }
@@ -381,6 +416,16 @@ func checkCanRewrite(repoPath, tool string, keepListed bool, files map[string]bo
 	}
 	repo.bare = isBare == "true"
 
+	// A shallow clone: the rewrite would make its oldest commits roots (the
+	// history is cut there), and its bundle could not be cloned, as their
+	// parents are missing (git bundle verify does not see it).
+	if shallow, err := gitOutput(repoPath, "rev-parse", "--is-shallow-repository"); err != nil {
+		return cannot(err)
+	} else if shallow == "true" {
+		return repo, refusal("The repository is a shallow clone: its oldest commits lack their parents, so rewriting would cut the history there, and its backup (git bundle) could not be restored.", nil,
+			"Fetch the whole history first (git fetch --unshallow), then run Clean again.")
+	}
+
 	if repo.bare {
 		// No work tree, so no work to lose.
 		return repo, detachedHeadRefusal(repoPath, tool)
@@ -516,41 +561,80 @@ var historyTool = func(c *Cleaner, repoPath, tool string, secrets, patterns []st
 	}
 }
 
+// toolProblem says why tool cannot run, and what to do, or "" when it can. It
+// is a variable so that a test can fake an installed tool.
+var toolProblem = func(tool string) string {
+	switch tool {
+	case "bfg":
+		_, _, problem := bfgCommand()
+		return problem
+	case "filter-repo":
+		if !HasFilterRepo() {
+			return "git-filter-repo was not found: install it (brew install git-filter-repo, or pip install git-filter-repo)."
+		}
+	}
+	return ""
+}
+
 // rewriteHistory rewrites every branch and tag with tool, once
-// checkCanRewrite has passed. The uncommitted changes of repo.dirty are set
+// checkCanRewrite has passed. It first refuses a tool that cannot run, so that
+// no backup is written, nor change set aside, for nothing. Unless
+// opts.NoBackup, it then writes a git bundle of every ref outside the
+// repository (backupRepository), and changes nothing when it cannot. The
+// uncommitted changes of repo.dirty are set
 // aside and the tracked files reset to HEAD, so that the tool sees a clean
 // work tree: git filter-branch refuses any other, and git-filter-repo
 // --force would discard the changes. They are put back afterwards. When the
 // tool fails without having changed any ref, the index is put back too, and
-// the repository is as it was.
+// the repository is as it was: the bundle is then deleted, as it would only
+// be one more copy of the secrets.
 func (c *Cleaner) rewriteHistory(repoPath, tool string, secrets, patterns []string, repo repoState, opts CleanOptions) (*CleanResult, error) {
+	if problem := toolProblem(tool); problem != "" {
+		return &CleanResult{Message: refusal(problem, nil,
+			"Fix that, or choose another history tool, then run Clean again.")}, nil
+	}
+
+	// Before anything is changed.
+	var bundle string
+	if !opts.NoBackup {
+		var refused string
+		if bundle, refused = backupRepository(repoPath, repo.bare, opts.BackupDir); refused != "" {
+			return &CleanResult{Message: refused}, nil
+		}
+	}
+	unchanged := func() {
+		if bundle != "" {
+			os.Remove(bundle)
+			bundle = ""
+		}
+	}
+
 	kept, err := setAside(repoPath, repo.dirty)
 	if err != nil {
+		unchanged()
 		return &CleanResult{
 			Message: fmt.Sprintf("Cannot set aside the uncommitted changes: %v. Nothing was changed.", err),
 		}, nil
 	}
 
-	// Only now, so that a refused clean creates nothing.
-	var backupBranch string
-	if !opts.NoBackup {
-		backupBranch = fmt.Sprintf("backup-before-clean-%d", os.Getpid())
-		runTool(repoPath, nil, "git", "branch", backupBranch)
-	}
-
 	before, errBefore := refsAndHead(repoPath)
 	result, err := historyTool(c, repoPath, tool, secrets, patterns, opts)
 	if err != nil {
+		// The tools only return an error before they run.
 		kept.restore(true)
+		unchanged()
 		return nil, err
 	}
-	result.BackupBranch = backupBranch
 
 	partly := false
 	if !result.Success {
 		after, errAfter := refsAndHead(repoPath)
 		partly = errBefore != nil || errAfter != nil || after != before
+		if !partly {
+			unchanged()
+		}
 	}
+	result.BackupBundle = bundle
 
 	// The old index stages the old files, secrets included: it is only put
 	// back when no ref changed.
@@ -632,9 +716,14 @@ func (c *Cleaner) cleanWithBFG(repoPath string, secrets []string, opts CleanOpti
 		return nil, err
 	}
 
+	name, args, problem := bfgCommand()
+	if problem != "" {
+		return &CleanResult{Message: problem}, nil
+	}
 	// --no-blob-protection: by default BFG leaves the files of the HEAD
 	// commit as they are, so the secrets would stay in the last commit.
-	out, err := runTool(repoPath, nil, "bfg", "--no-blob-protection", "--replace-text", replacementsFile, absRepo)
+	args = append(args, "--no-blob-protection", "--replace-text", replacementsFile, absRepo)
+	out, err := runTool(repoPath, nil, name, args...)
 	if err != nil {
 		return toolFailure("BFG", err, out), nil
 	}

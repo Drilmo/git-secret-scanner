@@ -186,8 +186,8 @@ func (m *Model) createCleanConfirmForm() *huh.Form {
 			huh.NewConfirm().
 				Title("⚠️  WARNING: This will rewrite git history!").
 				// Short lines: the form cuts them at about 80 columns.
-				Description("Every branch and tag is rewritten. This cannot be undone:\n" +
-					"make a copy of the repository first.\n" +
+				Description("Every branch and tag is rewritten. A backup of the repository\n" +
+					"(a git bundle, next to it) is written first: it holds the secrets.\n" +
 					"A force push is needed afterwards:\n" +
 					"  git push --force --all && git push --force --tags\n" +
 					"git-filter-repo also removes the 'origin' remote; the results\n" +

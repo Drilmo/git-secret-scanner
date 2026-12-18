@@ -65,6 +65,9 @@ func initTestRepo(t *testing.T) string {
 	}
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	// git reads the global ignore file $XDG_CONFIG_HOME/git/ignore (else
+	// ~/.config/git/ignore) even with GIT_CONFIG_GLOBAL=/dev/null.
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	for _, k := range gitLocalEnvVars {
 		if _, ok := os.LookupEnv(k); ok {
 			// t.Setenv registers the restore of the original value; the

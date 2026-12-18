@@ -3,7 +3,6 @@ package tui
 import (
 	"encoding/json"
 	"fmt"
-	"os"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -27,6 +26,7 @@ type scanDoneMsg struct {
 	result     interface{}
 	err        error
 	outputPath string
+	workTree   string // set when git does not ignore outputPath there
 }
 type analyzeDoneMsg struct {
 	result     *analyzer.Analysis
@@ -184,6 +184,7 @@ func (m *Model) startScan() tea.Cmd {
 					"count":  count,
 				},
 				outputPath: streamPath,
+				workTree:   scanner.ExposedInWorkTree(streamPath),
 			}
 
 		case "fast":
@@ -214,7 +215,7 @@ func (m *Model) startScan() tea.Cmd {
 			if err := saveResultToFile(result, jsonPath); err != nil {
 				return scanDoneMsg{err: err}
 			}
-			return scanDoneMsg{result: result, outputPath: jsonPath}
+			return scanDoneMsg{result: result, outputPath: jsonPath, workTree: scanner.ExposedInWorkTree(jsonPath)}
 
 		default: // full
 			// Full mode uses .json extension
@@ -244,7 +245,7 @@ func (m *Model) startScan() tea.Cmd {
 			if err := saveResultToFile(result, jsonPath); err != nil {
 				return scanDoneMsg{err: err}
 			}
-			return scanDoneMsg{result: result, outputPath: jsonPath}
+			return scanDoneMsg{result: result, outputPath: jsonPath, workTree: scanner.ExposedInWorkTree(jsonPath)}
 		}
 	}
 }
@@ -258,10 +259,12 @@ func (m Model) updateScanProgress(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case scanDoneMsg:
-		if msg.err != nil {
-			m.err = msg.err
-		}
+		// Assigned even when empty: what an earlier scan left must not
+		// show on this scan's results.
+		m.err = msg.err
 		m.scanResult = msg.result
+		m.scanOutputFile = msg.outputPath
+		m.scanFileWorkTree = msg.workTree
 		m.view = ViewScanResults
 		return m, nil
 
@@ -296,10 +299,13 @@ func (m Model) viewScanResults() string {
 	sb.WriteString(titleStyle.Render("✅ Scan Complete"))
 	sb.WriteString("\n\n")
 
-	// Get output path from scanDoneMsg (stored in scanResult if available)
-	outputPath := "secrets.json"
-	if m.scanOutputPath != nil && *m.scanOutputPath != "" {
-		outputPath = *m.scanOutputPath
+	// The file the scan wrote: the scan mode sets its extension.
+	outputPath := m.scanOutputFile
+	if outputPath == "" {
+		outputPath = "secrets.json"
+		if m.scanOutputPath != nil && *m.scanOutputPath != "" {
+			outputPath = *m.scanOutputPath
+		}
 	}
 
 	if m.err != nil {
@@ -338,10 +344,22 @@ func (m Model) viewScanResults() string {
 		sb.WriteString(fmt.Sprintf("%s %s\n", keyStyle.Render("Output file:"), successStyle.Render(outputPath)))
 	}
 
+	if m.err == nil && m.scanFileWorkTree != "" {
+		sb.WriteString("\n" + warningStyle.Render(outputFileWarning(outputPath, m.scanFileWorkTree)) + "\n")
+	}
+
 	help := helpStyle.Render("esc: back to menu")
 	sb.WriteString("\n\n" + help)
 
 	return successBoxStyle.Render(sb.String())
+}
+
+// outputFileWarning warns that the scan results file at path, which git does
+// not ignore in the work tree workTree, could be committed.
+func outputFileWarning(path, workTree string) string {
+	return "⚠️  " + path + " holds the secret values in clear text,\n" +
+		"   and git does not ignore it in " + workTree + ": a git add could commit it.\n" +
+		"   Add it to .gitignore, or write the results outside the repository."
 }
 
 // Analyze form handling
@@ -556,6 +574,8 @@ func (m Model) viewCleanForm() string {
 	sb.WriteString(errorStyle.Render("⚠️  Important:"))
 	sb.WriteString("\n")
 	sb.WriteString("  • This rewrites git history permanently\n")
+	sb.WriteString("  • A backup (git bundle) is first written next to the\n")
+	sb.WriteString("    repository: it still holds the secrets\n")
 	sb.WriteString("  • A force push is needed afterwards\n")
 	sb.WriteString("  • Uncommitted changes stop the clean (with source both,\n")
 	sb.WriteString("    only those outside the scanned files)\n")
@@ -760,8 +780,8 @@ func (m Model) viewCleanResults() string {
 					sb.WriteString(fmt.Sprintf("%s %d\n", keyStyle.Render("Patterns used:"), result.PatternsUsed))
 				}
 
-				if result.BackupBranch != "" {
-					sb.WriteString(fmt.Sprintf("%s %s\n", keyStyle.Render("Backup branch:"), result.BackupBranch))
+				if result.BackupBundle != "" {
+					sb.WriteString("\n" + warningStyle.Render(cleaner.BackupAdvice(result.BackupBundle)) + "\n")
 				}
 
 				// Show appropriate next steps based on source and actual changes
@@ -800,6 +820,9 @@ func (m Model) viewCleanResults() string {
 					next("Force push: git push --force --all")
 					next("Force push tags: git push --force --tags")
 					next("Notify collaborators to re-clone")
+					if result.BackupBundle != "" {
+						next("Once all is checked, delete the backup above (it holds the secrets)")
+					}
 					next("Rotate all exposed credentials")
 				}
 			}
@@ -829,11 +852,20 @@ func min(a, b int) int {
 	return b
 }
 
-// saveResultToFile saves scan result to JSON file
+// saveResultToFile saves scan result to JSON file, that only the user can
+// read: it holds the secret values in clear text.
 func saveResultToFile(result *scanner.ScanResult, path string) error {
 	data, err := json.MarshalIndent(result, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0644)
+	f, err := scanner.CreateOutputFile(path)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return err
 }

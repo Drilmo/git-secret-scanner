@@ -66,6 +66,8 @@ type Model struct {
 	scanTotal        int
 	scanFound        int
 	scanResult       interface{}
+	scanOutputFile   string // the file the scan wrote (the mode sets its extension)
+	scanFileWorkTree string // set when git does not ignore that file there
 
 	// Analyze state (pointers for huh form compatibility)
 	analyzeInputPath   *string
@@ -143,6 +145,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// No key quits or leaves while a clean runs: it may have set
 		// uncommitted changes aside, and puts them back when it ends.
 		if m.view == ViewCleanProgress {
+			return m, nil
+		}
+
+		// Esc does not leave a running scan: its results, and the warning
+		// about its output file, only show on the screen that follows it.
+		if m.view == ViewScanProgress && msg.String() == "esc" {
 			return m, nil
 		}
 
