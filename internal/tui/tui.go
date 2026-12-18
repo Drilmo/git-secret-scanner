@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/Drilmo/git-secret-scanner/internal/cleaner"
 	"github.com/Drilmo/git-secret-scanner/internal/config"
 	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
@@ -139,7 +140,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.KeyMsg:
-		// ctrl+c always quits
+		// No key quits or leaves while a clean runs: it may have set
+		// uncommitted changes aside, and puts them back when it ends.
+		if m.view == ViewCleanProgress {
+			return m, nil
+		}
+
+		// Elsewhere, ctrl+c always quits
 		if msg.String() == "ctrl+c" {
 			return m, tea.Quit
 		}
@@ -343,7 +350,7 @@ type installCmd struct {
 var availableTools = []toolInfo{
 	{
 		name:  "git-filter-repo",
-		check: hasFilterRepo,
+		check: cleaner.HasFilterRepo,
 		desc:  "Recommended - Fast and safe",
 		installCmds: []installCmd{
 			{"Homebrew (macOS)", "brew", []string{"install", "git-filter-repo"}},
@@ -354,7 +361,7 @@ var availableTools = []toolInfo{
 	},
 	{
 		name:  "bfg",
-		check: hasBFG,
+		check: cleaner.HasBFG,
 		desc:  "Alternative - Java based",
 		installCmds: []installCmd{
 			{"Homebrew (macOS)", "brew", []string{"install", "bfg"}},
