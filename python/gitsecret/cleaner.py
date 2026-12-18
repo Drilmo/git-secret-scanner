@@ -257,7 +257,7 @@ class Cleaner:
             dir=repo_path,
         ) as f:
             for pattern in patterns:
-                f.write(f"regex:{pattern}===>***REMOVED***\n")
+                f.write(f"regex:{pattern}==>***REMOVED***\n")
             temp_file = f.name
 
         try:
