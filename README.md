@@ -202,6 +202,8 @@ Scans a git repository for secrets (passwords, tokens, API keys, etc.) using `gi
 {"file":"config/db.yml","key":"password","value":"secret123","maskedValue":"se******23","type":"password","commit":"abc1234","author":"Alice","date":"2024-01-15T10:30:00Z"}
 ```
 
+The results file holds the secret values in clear text. The Go TUI writes it readable by you only (mode `0600`, also when the file already existed), and its results screen warns when the file is in a git work tree that does not ignore it (`git check-ignore`), since a `git add` could then commit it: add it to `.gitignore`, or write it outside the repository.
+
 ### How Scanning Works
 
 1. For each keyword group (password, secret, token, api_key, etc.), runs:
@@ -276,7 +278,7 @@ Removes secrets from git history and/or current files by replacing them with `**
 If **Dry Run = No**, a second confirmation prompt appears:
 
 > **WARNING: This will rewrite git history!**
-> Every branch and tag is rewritten. This cannot be undone: make a copy of the repository first.
+> Every branch and tag is rewritten. A backup of the repository (a git bundle, next to it) is written first: it holds the secrets.
 > A force push is needed afterwards: `git push --force --all && git push --force --tags`
 > git-filter-repo also removes the `origin` remote; the results screen shows how to add it back.
 > All collaborators will need to re-clone the repository.
@@ -296,12 +298,14 @@ With source **both**, the history is rewritten first. The current files are clea
 
 If a tool fails after it has rewritten some refs, the clean says so, and resets the index to the new HEAD. A bare repository, such as a `git clone --mirror` copy, can be cleaned too: only its history is rewritten, as it has no current files.
 
+**Backup (Go TUI).** Once these checks pass, and before anything is changed, the clean writes a backup of the whole repository: a `git bundle` of every branch, tag and other ref with all their history (`git bundle create --all`), checked with `git bundle verify`. It goes in the folder that holds the repository (for a linked work tree inside the main one, the folder that holds the main one), or in the temp folder when that folder is not writable, under a name such as `myrepo-before-clean-20240115-103000.bundle`, readable by you only. If the backup cannot be written, the clean stops and changes nothing. The results screen gives its path. To get the repository back as it was before the clean: `git clone <bundle> <folder>` (`git clone --mirror <bundle> <folder>` restores every ref as it was). The bundle holds commits only, not uncommitted changes, and **it still holds the secrets**: delete it once you have checked the clean. When the tool fails without changing any ref, the bundle is deleted, since the repository is as it was. A clean of the current files only rewrites no history, and writes no bundle.
+
 ### Cleaning Tools
 
 | Tool | Installation | Speed | Recommendation |
 |------|-------------|-------|----------------|
 | **git-filter-repo** | `brew install git-filter-repo` or `pip install git-filter-repo` | Fast | **Recommended**. Modern, safe, well-maintained. |
-| **BFG Repo Cleaner** | `brew install bfg` | Fast | Good alternative. Requires Java. |
+| **BFG Repo Cleaner** | `brew install bfg`, or a `bfg.jar` in the current folder (run with `java -jar`) | Fast | Good alternative. Requires Java. |
 | **git-filter-branch** | Built-in (no install; the Go TUI needs `perl`, present on macOS and Linux) | Slow | **Always available** as fallback. |
 
 When set to `auto`, the tool selects the best available: filter-repo > BFG > filter-branch.
@@ -362,7 +366,8 @@ When dry run is enabled, the tool shows:
 3. Force push: `git push --force --all`
 4. Force push tags: `git push --force --tags`
 5. Notify collaborators to re-clone
-6. Rotate all exposed credentials
+6. Once all is checked, delete the backup bundle (Go TUI): it still holds the secrets
+7. Rotate all exposed credentials
 
 ---
 

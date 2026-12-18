@@ -163,8 +163,7 @@ func assertNotInHistory(t *testing.T, repo string, values ...string) {
 }
 
 // assertRefused fails unless res is a refusal that names every one of want,
-// and repo is still as before (refs, so no backup branch, HEAD, status and
-// files).
+// and repo is still as before (refs, HEAD, status and files).
 func assertRefused(t *testing.T, repo, before string, res *CleanResult, err error, want ...string) {
 	t.Helper()
 	if err != nil {
@@ -255,7 +254,7 @@ func TestCleanRefusesUncommittedChanges(t *testing.T) {
 			if strings.Contains(res.Message, "secrets.json") {
 				t.Errorf("message names an untracked file: %q", res.Message)
 			}
-			// Same refs (no backup branch), HEAD, status and files.
+			// Same refs, HEAD, status and files.
 			if after := snapshot(t, repo); after != before {
 				t.Errorf("Clean changed the repository:\nbefore:\n%s\nafter:\n%s", before, after)
 			}
@@ -654,7 +653,7 @@ func TestCleanRefusesAMergeInProgress(t *testing.T) {
 	assertRefused(t, repo, before, res, err, "unresolved conflicts", "web/.env")
 }
 
-func TestCleanCreatesNoBackupBranchWhenItCannotSetChangesAside(t *testing.T) {
+func TestCleanLeavesNoBackupWhenItCannotSetChangesAside(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlinks")
 	}
@@ -667,14 +666,18 @@ func TestCleanCreatesNoBackupBranchWhenItCannotSetChangesAside(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := snapshot(t, repo)
+	backups := t.TempDir()
 
 	res, err := New().Clean(repo, testSecrets, CleanOptions{
 		Tool:      "filter-repo",
 		Source:    "both",
 		FilePaths: listed(".env", "web/.env"),
 		Force:     true,
+		BackupDir: backups,
 	})
 	assertRefused(t, repo, before, res, err, "Cannot set aside", "web/.env is not a regular file")
+	// The bundle written first is deleted: nothing was changed.
+	assertNoBundle(t, backups)
 }
 
 func TestCleanBareMirror(t *testing.T) {
@@ -710,7 +713,7 @@ func TestCleanBFGOnBareMirror(t *testing.T) {
 	// run does. BFG is not needed: what is tested is what Clean does around
 	// it (no git reset --hard without a work tree).
 	dir := t.TempDir()
-	script := "#!/bin/sh\nfor a; do repo=$a; done\nexec git -C \"$repo\" update-ref refs/heads/rewritten HEAD\n"
+	script := "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\nfor a; do repo=$a; done\nexec git -C \"$repo\" update-ref refs/heads/rewritten HEAD\n"
 	if err := os.WriteFile(filepath.Join(dir, "bfg"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}

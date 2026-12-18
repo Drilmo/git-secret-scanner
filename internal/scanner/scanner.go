@@ -705,7 +705,7 @@ func (s *Scanner) ScanStream(repoPath, outputPath string, opts ScanOptions) (int
 		opts.Branch = "--all"
 	}
 
-	file, err := os.Create(outputPath)
+	file, err := CreateOutputFile(outputPath)
 	if err != nil {
 		return 0, err
 	}
@@ -868,7 +868,7 @@ func GetAllValues(scanResult *ScanResult) []string {
 
 // ScanCurrentStream scans current files and writes to JSONL file as it goes
 func (s *Scanner) ScanCurrentStream(repoPath, outputPath string) (int, error) {
-	file, err := os.Create(outputPath)
+	file, err := CreateOutputFile(outputPath)
 	if err != nil {
 		return 0, err
 	}
@@ -1200,7 +1200,7 @@ func (s *Scanner) ScanBoth(repoPath string, opts ScanOptions) (*ScanResult, erro
 
 // ScanBothStream scans both current files and git history to JSONL
 func (s *Scanner) ScanBothStream(repoPath, outputPath string, opts ScanOptions) (int, error) {
-	file, err := os.Create(outputPath)
+	file, err := CreateOutputFile(outputPath)
 	if err != nil {
 		return 0, err
 	}

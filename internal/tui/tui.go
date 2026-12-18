@@ -66,6 +66,8 @@ type Model struct {
 	scanTotal        int
 	scanFound        int
 	scanResult       interface{}
+	scanOutputFile   string // the file the scan wrote (the mode sets its extension)
+	scanFileWorkTree string // set when git does not ignore that file there
 
 	// Analyze state (pointers for huh form compatibility)
 	analyzeInputPath   *string

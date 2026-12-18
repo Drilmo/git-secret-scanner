@@ -184,6 +184,27 @@ func TestCleanE2EOnWorkingRepo(t *testing.T) {
 				t.Errorf("tool = %q, want %q", msg.result.Tool, tc.tool)
 			}
 
+			// The backup, outside the repository, still holds the secrets:
+			// the results screen gives its path and says so.
+			bundle := msg.result.BackupBundle
+			if bundle == "" {
+				t.Fatalf("no backup bundle: %+v", msg.result)
+			}
+			top, err := filepath.EvalSymlinks(repo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rel, err := filepath.Rel(top, bundle); err == nil && !strings.HasPrefix(rel, "..") {
+				t.Errorf("the bundle %s is inside the repository", bundle)
+			}
+			e2eGit(t, repo, "bundle", "verify", bundle)
+			view := Model{cleanResult: msg.result}.viewCleanResults()
+			for _, want := range []string{bundle, "git clone", "holds the secrets"} {
+				if !strings.Contains(view, want) {
+					t.Errorf("the results screen has no %q:\n%s", want, view)
+				}
+			}
+
 			history := e2eGit(t, repo, "log", "--all", "-p")
 			for _, v := range e2eValues {
 				if strings.Contains(history, v) {
