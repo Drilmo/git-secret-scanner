@@ -2,8 +2,10 @@ package scanner
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,13 +19,13 @@ import (
 
 // Secret represents a found secret
 type Secret struct {
-	File             string         `json:"file"`
-	Key              string         `json:"key"`
-	Type             string         `json:"type"`
-	ChangeCount      int            `json:"changeCount"`
-	TotalOccurrences int            `json:"totalOccurrences"`
-	Authors          []string       `json:"authors"`
-	History          []SecretValue  `json:"history"`
+	File             string        `json:"file"`
+	Key              string        `json:"key"`
+	Type             string        `json:"type"`
+	ChangeCount      int           `json:"changeCount"`
+	TotalOccurrences int           `json:"totalOccurrences"`
+	Authors          []string      `json:"authors"`
+	History          []SecretValue `json:"history"`
 }
 
 // SecretValue represents a specific value of a secret
@@ -164,32 +166,244 @@ type valueData struct {
 	lastSeen  time.Time
 }
 
-// pickaxeArgs returns the git log pickaxe arguments for keyword.
-// git log -S is case-sensitive; -i (--regexp-ignore-case) makes it
+// Output formats of the history scans: searchKeyword (Full) parses
+// COMMIT_START| lines, streamKeyword (Stream) COMMIT| lines.
+const (
+	fullLogFormat   = "--pretty=format:COMMIT_START|%H|%an|%aI"
+	streamLogFormat = "--pretty=format:COMMIT|%H|%an|%aI"
+)
+
+// ereSpecialChars are the POSIX extended regex special characters. Before
+// one of them a backslash makes it literal; before any other character its
+// meaning is undefined, and GNU regex reads \< \> \b \w and others as
+// operators. regexp.QuoteMeta is not used for that reason: it also escapes
+// ] and }, which are ordinary characters in an ERE.
+const ereSpecialChars = `\.[()*+?{|^$`
+
+// escapeERE returns a POSIX extended regex that matches s literally.
+// The special characters are ASCII and no byte of a multi-byte UTF-8
+// sequence is ASCII, so s is walked byte by byte and kept unchanged apart
+// from the added backslashes.
+func escapeERE(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if strings.IndexByte(ereSpecialChars, s[i]) >= 0 {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+// pickaxeArgs returns the git log arguments that keep the commits adding or
+// removing a line that contains keyword.
+//
+// -G, not -S: -S only keeps the commits that change how many times keyword
+// occurs, so replacing DB_PASSWORD=old by DB_PASSWORD=new was invisible.
+// -G keeps every commit with an added or removed line that matches, and
+// prints only the matching files of each commit. git always compiles the
+// -G pattern as a POSIX extended regex (--basic-regexp and
+// --extended-regexp only apply to --grep, --author and --committer), hence
+// escapeERE and no flavour option. -i (--regexp-ignore-case) makes it
 // honour Settings.CaseSensitive == false like the line filter does.
 func (s *Scanner) pickaxeArgs(keyword string) []string {
-	args := []string{fmt.Sprintf("-S%s", keyword)}
+	args := []string{"-G" + escapeERE(keyword)}
 	if !s.config.Settings.CaseSensitive {
 		args = append(args, "-i")
 	}
 	return args
 }
 
-func (s *Scanner) searchKeyword(repoPath, keyword, branch string, index map[string]*secretData, mu *sync.Mutex) int {
-	args := []string{"log", branch}
+// gitLogArgs returns the arguments of the git command that prints, with
+// their diff, the commits of branch adding or removing a line that contains
+// keyword. format is fullLogFormat or streamLogFormat.
+//
+// -c core.quotePath=false makes git print a non-ASCII path as it is
+// (é.env) instead of C-quoting it ("b/\303\251.env"), which the " b/"
+// parsers would miss. (A path holding a tab, a quote or a backslash is still
+// quoted: see diffHeaderFile.) --no-color, --root and the two prefixes pin the
+// layout of the output against the user's git configuration: color.ui=always
+// wraps the "diff --git" and "+" lines in escape sequences, log.showRoot=false
+// hides the diff of the root commit, and diff.noprefix=true drops the "b/"
+// the parsers split the path on. All exclusion pathspecs follow a single
+// "--".
+func (s *Scanner) gitLogArgs(keyword, branch, format string) []string {
+	args := []string{"-c", "core.quotePath=false", "log", branch}
 	args = append(args, s.pickaxeArgs(keyword)...)
-	args = append(args, "--pretty=format:COMMIT_START|%H|%an|%aI", "-p")
-
-	// Add file exclusions (all pathspecs after single --)
+	args = append(args, format, "-p", "--no-color", "--root", "--src-prefix=a/", "--dst-prefix=b/")
 	if len(s.config.ExcludeBinaryExtensions) > 0 {
 		args = append(args, "--")
 		for _, ext := range s.config.ExcludeBinaryExtensions {
 			args = append(args, fmt.Sprintf(":!*%s", ext))
 		}
 	}
+	return args
+}
 
-	cmd := exec.Command("git", args...)
+// isASCII reports whether every byte of s is ASCII.
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+// gitLogCommand returns the command of gitLogArgs, to run in repoPath.
+//
+// LC_ALL=C: under a UTF-8 locale, git -G on macOS skips a changed line
+// holding a non-UTF-8 byte before the keyword (git -S did not). In the C
+// locale the regex matches bytes, which is enough when it cannot change
+// what matches: with a case-sensitive config, or with an ASCII keyword. The
+// one case left alone is a non-ASCII keyword with -i: the C locale folds
+// ASCII letters only, whereas git -S -i under UTF-8 also folds é/É, so the
+// user's locale is kept there and the scan matches as -S did.
+func (s *Scanner) gitLogCommand(repoPath, keyword, branch, format string) *exec.Cmd {
+	cmd := exec.Command("git", s.gitLogArgs(keyword, branch, format)...)
 	cmd.Dir = repoPath
+	cmd.Env = os.Environ()
+	if s.config.Settings.CaseSensitive || isASCII(keyword) {
+		cmd.Env = append(cmd.Env, "LC_ALL=C")
+	}
+	return cmd
+}
+
+// maxDiffLine is the size of the buffer that reads the git output: a diff
+// line this long, or longer, is dropped.
+const maxDiffLine = 1024 * 1024
+
+// skipLongLines is bufio.ScanLines for a Scanner whose buffer holds max
+// bytes, except that a longer line is dropped instead of ending the scan
+// with bufio.ErrTooLong. A minified bundle or a source map is one line of
+// several MiB: ending the scan there would leave git blocked on a full pipe
+// and lose everything printed after that line.
+func skipLongLines(max int) bufio.SplitFunc {
+	skipping := false
+	return func(data []byte, atEOF bool) (int, []byte, error) {
+		if skipping {
+			i := bytes.IndexByte(data, '\n')
+			if i < 0 {
+				return len(data), nil, nil
+			}
+			skipping = false
+			if atEOF && i+1 < len(data) {
+				// The Scanner stops on a call that returns no token once the
+				// reader is at EOF (a reader may return its last data together
+				// with io.EOF): read the next line now rather than lose
+				// everything after the skipped one.
+				advance, token, err := bufio.ScanLines(data[i+1:], atEOF)
+				return i + 1 + advance, token, err
+			}
+			return i + 1, nil, nil
+		}
+		advance, token, err := bufio.ScanLines(data, atEOF)
+		if advance == 0 && token == nil && err == nil && len(data) >= max {
+			skipping = true
+			return len(data), nil, nil
+		}
+		return advance, token, err
+	}
+}
+
+// newDiffScanner returns a line scanner over the output of gitLogCommand.
+func newDiffScanner(r io.Reader) *bufio.Scanner {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, maxDiffLine), maxDiffLine)
+	scanner.Split(skipLongLines(maxDiffLine))
+	return scanner
+}
+
+// unquoteCPath undoes the C-style quoting git applies to a path it prints
+// between double quotes: the escapes \a \b \t \n \v \f \r \" \\ and \ooo (an
+// octal byte). ok is false if q is not one well-formed quoted string.
+// strconv.Unquote is not used: it rejects, or turns into U+FFFD, a raw byte
+// that is not valid UTF-8, and core.quotePath=false leaves such bytes as
+// they are inside a path that is quoted for another reason.
+func unquoteCPath(q string) (path string, ok bool) {
+	if len(q) < 2 || q[0] != '"' || q[len(q)-1] != '"' {
+		return "", false
+	}
+	q = q[1 : len(q)-1]
+	b := make([]byte, 0, len(q))
+	for i := 0; i < len(q); i++ {
+		c := q[i]
+		if c == '"' {
+			return "", false
+		}
+		if c != '\\' {
+			b = append(b, c)
+			continue
+		}
+		i++
+		if i >= len(q) {
+			return "", false
+		}
+		switch c = q[i]; c {
+		case 'a':
+			b = append(b, '\a')
+		case 'b':
+			b = append(b, '\b')
+		case 't':
+			b = append(b, '\t')
+		case 'n':
+			b = append(b, '\n')
+		case 'v':
+			b = append(b, '\v')
+		case 'f':
+			b = append(b, '\f')
+		case 'r':
+			b = append(b, '\r')
+		case '"', '\\':
+			b = append(b, c)
+		case '0', '1', '2', '3':
+			if i+2 >= len(q) || q[i+1] < '0' || q[i+1] > '7' || q[i+2] < '0' || q[i+2] > '7' {
+				return "", false
+			}
+			b = append(b, (c-'0')<<6|(q[i+1]-'0')<<3|(q[i+2]-'0'))
+			i += 2
+		default:
+			return "", false
+		}
+	}
+	return string(b), true
+}
+
+// diffHeaderFile returns the path of the file a "diff --git" header
+// introduces, or "" if the scan must skip it: a path the config ignores, or
+// a header it cannot read. The caller resets its current file to this value,
+// so the lines of a skipped file are never credited to the file printed
+// before it.
+//
+// The path is what follows the first " b/" of the header. git C-quotes a
+// path holding a tab, a quote, a backslash or a control character, whatever
+// core.quotePath says: the header is then
+// diff --git "a/t\tab.env" "b/t\tab.env", and the path is the unquoted
+// "b/..." string. A header holding ` "b/` is always of that kind, since an
+// unquoted path cannot hold a quote.
+func (s *Scanner) diffHeaderFile(line string) string {
+	file := ""
+	if idx := strings.Index(line, ` "b/`); idx != -1 {
+		if p, ok := unquoteCPath(line[idx+1:]); ok {
+			file = strings.TrimPrefix(p, "b/")
+		}
+	} else if idx := strings.Index(line, " b/"); idx != -1 {
+		file = line[idx+3:]
+	}
+	if file != "" && s.config.ShouldIgnoreFile(file) {
+		return ""
+	}
+	return file
+}
+
+func (s *Scanner) searchKeyword(repoPath, keyword, branch string, index map[string]*secretData, mu *sync.Mutex) int {
+	// An empty keyword would make -G take the next argument as its pattern.
+	if keyword == "" {
+		return 0
+	}
+
+	cmd := s.gitLogCommand(repoPath, keyword, branch, fullLogFormat)
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -200,8 +414,7 @@ func (s *Scanner) searchKeyword(repoPath, keyword, branch string, index map[stri
 		return 0
 	}
 
-	scanner := bufio.NewScanner(stdout)
-	scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
+	scanner := newDiffScanner(stdout)
 
 	var currentCommit *commitInfo
 	var currentFile string
@@ -224,13 +437,7 @@ func (s *Scanner) searchKeyword(repoPath, keyword, branch string, index map[stri
 		}
 
 		if strings.HasPrefix(line, "diff --git") {
-			if idx := strings.Index(line, " b/"); idx != -1 {
-				currentFile = line[idx+3:]
-				// Check if file should be ignored
-				if s.config.ShouldIgnoreFile(currentFile) {
-					currentFile = "" // Reset to skip this file
-				}
-			}
+			currentFile = s.diffHeaderFile(line)
 			continue
 		}
 
@@ -301,6 +508,9 @@ func (s *Scanner) searchKeyword(repoPath, keyword, branch string, index map[stri
 		}
 	}
 
+	// Let git finish if the scanner stopped early: Wait would block on a git
+	// stuck writing to a pipe nobody reads.
+	io.Copy(io.Discard, stdout)
 	cmd.Wait()
 	return findings
 }
@@ -419,20 +629,12 @@ func (s *Scanner) ScanStream(repoPath, outputPath string, opts ScanOptions) (int
 }
 
 func (s *Scanner) streamKeyword(repoPath, keyword, branch string, file *os.File, seen map[string]bool) int {
-	args := []string{"log", branch}
-	args = append(args, s.pickaxeArgs(keyword)...)
-	args = append(args, "--pretty=format:COMMIT|%H|%an|%aI", "-p")
-
-	// Add file exclusions (all pathspecs after single --)
-	if len(s.config.ExcludeBinaryExtensions) > 0 {
-		args = append(args, "--")
-		for _, ext := range s.config.ExcludeBinaryExtensions {
-			args = append(args, fmt.Sprintf(":!*%s", ext))
-		}
+	// An empty keyword would make -G take the next argument as its pattern.
+	if keyword == "" {
+		return 0
 	}
 
-	cmd := exec.Command("git", args...)
-	cmd.Dir = repoPath
+	cmd := s.gitLogCommand(repoPath, keyword, branch, streamLogFormat)
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -443,8 +645,7 @@ func (s *Scanner) streamKeyword(repoPath, keyword, branch string, file *os.File,
 		return 0
 	}
 
-	scanner := bufio.NewScanner(stdout)
-	scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
+	scanner := newDiffScanner(stdout)
 
 	var currentCommit *commitInfo
 	var currentFile string
@@ -467,13 +668,7 @@ func (s *Scanner) streamKeyword(repoPath, keyword, branch string, file *os.File,
 		}
 
 		if strings.HasPrefix(line, "diff --git") {
-			if idx := strings.Index(line, " b/"); idx != -1 {
-				currentFile = line[idx+3:]
-				// Check if file should be ignored
-				if s.config.ShouldIgnoreFile(currentFile) {
-					currentFile = "" // Reset to skip this file
-				}
-			}
+			currentFile = s.diffHeaderFile(line)
 			continue
 		}
 
@@ -525,6 +720,9 @@ func (s *Scanner) streamKeyword(repoPath, keyword, branch string, file *os.File,
 		}
 	}
 
+	// Let git finish if the scanner stopped early: Wait would block on a git
+	// stuck writing to a pipe nobody reads.
+	io.Copy(io.Discard, stdout)
 	cmd.Wait()
 	return count
 }
