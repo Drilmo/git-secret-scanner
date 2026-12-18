@@ -556,6 +556,10 @@ func (m Model) viewCleanForm() string {
 	sb.WriteString(errorStyle.Render("⚠️  Important:"))
 	sb.WriteString("\n")
 	sb.WriteString("  • This rewrites git history permanently\n")
+	sb.WriteString("  • A force push is needed afterwards\n")
+	sb.WriteString("  • Uncommitted changes stop the clean (with source both,\n")
+	sb.WriteString("    only those outside the scanned files)\n")
+	sb.WriteString("  • So do stash entries, and a merge or rebase in progress\n")
 	sb.WriteString("  • All collaborators must re-clone after push\n")
 	sb.WriteString("  • Always rotate exposed credentials\n")
 	sb.WriteString("\n\n")
@@ -635,9 +639,13 @@ func (m *Model) startClean() tea.Cmd {
 		c := cleaner.New()
 		result, err := c.Clean(repoPath, loadResult.Secrets, cleaner.CleanOptions{
 			Tool:      tool,
-			Source:    loadResult.Source,    // Auto-detected from scan file
-			FilePaths: loadResult.FileMap,   // Only clean files listed in scan results
+			Source:    loadResult.Source,  // Auto-detected from scan file
+			FilePaths: loadResult.FileMap, // Only clean files listed in scan results
 			DryRun:    dryRun,
+			// A real clean only starts after ViewCleanConfirm: the user
+			// agreed to rewrite history, so git-filter-repo may rewrite a
+			// repository that is not a fresh clone.
+			Force: !dryRun,
 		})
 
 		return cleanDoneMsg{result: result, err: err}
@@ -647,9 +655,9 @@ func (m *Model) startClean() tea.Cmd {
 func (m Model) updateCleanProgress(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case cleanDoneMsg:
-		if msg.err != nil {
-			m.err = msg.err
-		}
+		// Assigned even when nil: an error from an earlier run must not
+		// show on this run's results.
+		m.err = msg.err
 		m.cleanResult = msg.result
 		m.view = ViewCleanResults
 		return m, nil
@@ -671,6 +679,7 @@ func (m Model) viewCleanProgress() string {
 	sb.WriteString(" Cleaning secrets...\n\n")
 
 	sb.WriteString(warningStyle.Render("This may take a while for large repositories."))
+	sb.WriteString("\n\n" + helpStyle.Render("Ctrl+C and Esc wait until the clean has finished."))
 
 	return boxStyle.Render(sb.String())
 }
@@ -757,10 +766,13 @@ func (m Model) viewCleanResults() string {
 
 				// Show appropriate next steps based on source and actual changes
 				sb.WriteString("\n" + warningStyle.Render("⚠️  Next steps:") + "\n")
+				// "git commit -a", not "git add -A": the scan results file
+				// (secrets.json) and untracked files such as .env must not
+				// be committed.
 				if result.Source == "current" {
 					if result.FilesModified > 0 {
 						sb.WriteString("  1. Review changes: git diff\n")
-						sb.WriteString("  2. Commit: git add -A && git commit -m 'Remove secrets'\n")
+						sb.WriteString("  2. Commit: git commit -a -m 'Remove secrets'\n")
 						sb.WriteString("  3. Push: git push\n")
 						sb.WriteString("  4. Rotate all exposed credentials\n")
 					} else {
@@ -769,28 +781,35 @@ func (m Model) viewCleanResults() string {
 						sb.WriteString("     → Run Clean again with 'Source: History' or 'Both'\n")
 						sb.WriteString("  1. Rotate all exposed credentials\n")
 					}
-				} else if result.Source == "history" {
-					sb.WriteString("  1. Verify: git log -p -S 'secret_value'\n")
-					sb.WriteString("  2. Force push: git push --force --all\n")
-					sb.WriteString("  3. Force push tags: git push --force --tags\n")
-					sb.WriteString("  4. Notify collaborators to re-clone\n")
-					sb.WriteString("  5. Rotate all exposed credentials\n")
 				} else {
-					// both
-					if result.FilesModified > 0 {
-						sb.WriteString("  1. Review current file changes: git diff\n")
-						sb.WriteString("  2. Commit current changes: git add -A && git commit -m 'Remove secrets'\n")
+					// history or both
+					step := 1
+					next := func(text string) {
+						sb.WriteString(fmt.Sprintf("  %d. %s\n", step, text))
+						step++
 					}
-					sb.WriteString("  3. Force push: git push --force --all\n")
-					sb.WriteString("  4. Force push tags: git push --force --tags\n")
-					sb.WriteString("  5. Notify collaborators to re-clone\n")
-					sb.WriteString("  6. Rotate all exposed credentials\n")
+					if result.Source == "history" {
+						next("Verify: git log -p -S 'secret_value'")
+					} else if result.FilesModified > 0 {
+						next("Review current file changes: git diff")
+						next("Commit current changes: git commit -a -m 'Remove secrets'")
+					}
+					if result.OriginURL != "" {
+						next("Add back the remote that git-filter-repo removed: git remote add origin " + result.OriginURL)
+					}
+					next("Force push: git push --force --all")
+					next("Force push tags: git push --force --tags")
+					next("Notify collaborators to re-clone")
+					next("Rotate all exposed credentials")
 				}
 			}
 		} else {
 			sb.WriteString(titleStyle.Render("❌ Clean Failed"))
 			sb.WriteString("\n\n")
 			sb.WriteString(errorStyle.Render(result.Message))
+			if result.OriginURL != "" {
+				sb.WriteString("\n\n" + warningStyle.Render("git-filter-repo removed the origin remote. Add it back: git remote add origin "+result.OriginURL))
+			}
 		}
 	}
 
