@@ -25,6 +25,7 @@ func TestShouldIgnoreValueKeepsRealSecrets(t *testing.T) {
 	cfg := DefaultConfig()
 	runIgnoreCases(t, cfg, []ignoreCase{
 		{"MyDefault2024", false},
+		{"MyTest2024!", false},
 		{"Example!2024", false},
 		{"Passxxx99", false},
 		{"Sup3rS3cret!", false},
@@ -38,6 +39,9 @@ func TestShouldIgnoreValueDropsPlaceholders(t *testing.T) {
 		{"changeme", true},
 		{"CHANGEME", true},
 		{"example", true},
+		{"test", true},
+		{"dummy", true},
+		{"fake", true},
 		{"xxx", true},
 		{"XXXXXXXX", true},
 		{"-----", true},
