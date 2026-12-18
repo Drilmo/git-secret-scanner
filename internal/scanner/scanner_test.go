@@ -672,6 +672,102 @@ func TestSkipLongLinesDataWithEOF(t *testing.T) {
 	}
 }
 
+// TestScanCurrentReadsPastLongLines: the current-file scans read with a
+// bufio.Scanner, whose default limit is 64 KiB. A longer line (a minified
+// bundle, an inlined image) ended the reading of its file without a word,
+// and the secrets after it were lost. No line of a file the scans read (at
+// most maxCurrentFile bytes) is dropped now, not even a last line, without
+// a newline, that fills the whole file (edge.env). No git repository is
+// needed: the current-file scans only walk the directory.
+func TestScanCurrentReadsPastLongLines(t *testing.T) {
+	dir := t.TempDir()
+	const edge = "DB_PASSWORD=Edge1Value77"
+	files := map[string]string{
+		"long.env": strings.Repeat("a", 200*1024) + "\nDB_PASSWORD=Sup3rS3cret!\n",
+		// The key=value pattern allows leading spaces.
+		"edge.env": strings.Repeat(" ", maxCurrentFile-len(edge)) + edge,
+	}
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := map[string]string{"long.env": "Sup3rS3cret!", "edge.env": "Edge1Value77"}
+	s := New(config.DefaultConfig())
+
+	res, err := s.ScanCurrent(dir)
+	if err != nil {
+		t.Fatalf("ScanCurrent: %v", err)
+	}
+	out := filepath.Join(t.TempDir(), "current.jsonl")
+	if _, err := s.ScanCurrentStream(dir, out); err != nil {
+		t.Fatalf("ScanCurrentStream: %v", err)
+	}
+	entries := readStreamEntries(t, out)
+	for file, value := range want {
+		if !hasValue(findSecret(res, file, "DB_PASSWORD"), value) {
+			t.Errorf("ScanCurrent: %s DB_PASSWORD not found; secrets: %+v", file, res.Secrets)
+		}
+		if !hasEntry(entries, file, "DB_PASSWORD", value) {
+			t.Errorf("ScanCurrentStream: %s DB_PASSWORD not found; entries: %+v", file, entries)
+		}
+	}
+}
+
+// TestScanCurrentSkipsNonRegularFiles: filepath.Walk hands over Lstat info, so
+// a symlink to /dev/zero passes the size check (the size of the link), and
+// os.Open follows it: the scans would read it forever. They must skip a link
+// to a file that is not regular, and still read the regular files around it.
+func TestScanCurrentSkipsNonRegularFiles(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no /dev/zero on Windows")
+	}
+	if _, err := os.Stat("/dev/zero"); err != nil {
+		t.Skipf("no /dev/zero: %v", err)
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "ok.env"), []byte("DB_PASSWORD=Okay1Value77\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/dev/zero", filepath.Join(dir, "z.env")); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	s := New(config.DefaultConfig())
+	out := filepath.Join(t.TempDir(), "current.jsonl")
+
+	// The scans run in a goroutine, without t, so that a regression fails
+	// after the deadline instead of hanging the whole test run.
+	type outcome struct {
+		res *ScanResult
+		err error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		res, err := s.ScanCurrent(dir)
+		if err == nil {
+			_, err = s.ScanCurrentStream(dir, out)
+		}
+		done <- outcome{res, err}
+	}()
+	var got outcome
+	select {
+	case got = <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("scan still running after 30s: a symlink to /dev/zero is read forever")
+	}
+	if got.err != nil {
+		t.Fatalf("scan: %v", got.err)
+	}
+
+	if !hasValue(findSecret(got.res, "ok.env", "DB_PASSWORD"), "Okay1Value77") {
+		t.Errorf("ScanCurrent: ok.env DB_PASSWORD not found; secrets: %+v", got.res.Secrets)
+	}
+	entries := readStreamEntries(t, out)
+	if !hasEntry(entries, "ok.env", "DB_PASSWORD", "Okay1Value77") {
+		t.Errorf("ScanCurrentStream: ok.env DB_PASSWORD not found; entries: %+v", entries)
+	}
+}
+
 func TestUnquoteCPath(t *testing.T) {
 	valid := map[string]string{
 		`"b/plain.env"`:              "b/plain.env",
@@ -713,6 +809,12 @@ func TestDiffHeaderFile(t *testing.T) {
 		`diff --git a/old.env "b/n\"ew.env"`:           `n"ew.env`,
 		`diff --git "a/o\"ld.env" b/new.env`:           "new.env",
 		`diff --git "a/d \"b/x.env" "b/d \"b/x.env"`:   `d "b/x.env`,
+		// The same path on both sides is read by its length, whatever " b/"
+		// it holds.
+		`diff --git a/web/.env b/web/.env`:         "web/.env",
+		`diff --git a/lib/b/x.env b/lib/b/x.env`:   "lib/b/x.env",
+		`diff --git a/plan b/x.env b/plan b/x.env`: "plan b/x.env",
+		`diff --git a/ b/x b/ b/x`:                 " b/x",
 		// Ignored by the config, quoted or not.
 		`diff --git a/x.md b/x.md`:         "",
 		`diff --git "a/x\".md" "b/x\".md"`: "",
@@ -723,6 +825,33 @@ func TestDiffHeaderFile(t *testing.T) {
 	} {
 		if got := s.diffHeaderFile(line); got != want {
 			t.Errorf("diffHeaderFile(%q) = %q, want %q", line, got, want)
+		}
+	}
+}
+
+func TestNewPathFile(t *testing.T) {
+	s := New(config.DefaultConfig()) // ignores *.md
+	for line, want := range map[string]string{
+		"+++ b/x.env":       "x.env",
+		"+++ b/lib/b/x.env": "lib/b/x.env",
+		// git ends the line with a tab when the path holds a space.
+		"+++ b/plan b/x.env\t":      "plan b/x.env",
+		"+++ b/x.env \t":            "x.env ",
+		`+++ "b/t\tab.env"`:         "t\tab.env",
+		"+++ \"b/q\\\" b/y.env\"\t": `q" b/y.env`,
+		// A deleted file has no new path.
+		"+++ /dev/null": "",
+		// Ignored by the config, quoted or not.
+		"+++ b/x.md":     "",
+		`+++ "b/x\".md"`: "",
+		// Unreadable: skipped, not guessed.
+		"+++ b/":    "",
+		`+++ "b/x`:  "",
+		`+++ "a/x"`: "",
+		"+++ x.env": "",
+	} {
+		if got := s.newPathFile(line); got != want {
+			t.Errorf("newPathFile(%q) = %q, want %q", line, got, want)
 		}
 	}
 }
@@ -786,5 +915,58 @@ func TestScanFindsFileWithQuotedPath(t *testing.T) {
 	}
 	if want := 1 + len(quoted); len(entries) != want {
 		t.Errorf("ScanStream: %d entries, want %d: %+v", len(entries), want, entries)
+	}
+}
+
+// TestScanReportsPathsHoldingB: the old parser took the path after the first
+// " b/" of the "diff --git a/<old> b/<new>" header, so a path holding " b/"
+// (plan b/x.env), or the new path of a file renamed from one, was cut at the
+// wrong place. web/.env and lib/b/x.env hold a "b/" without the space. The
+// rename comes with a content change, so its diff has a hunk; its header is
+// diff --git a/old b/a.env b/new.env.
+//
+// hunk.env adds two lines that start with "++": in a hunk,
+// "+++ b/other.env" is an added line, not the path of another file, and the
+// lines after it stay credited to hunk.env. The old "+++" filter dropped
+// such lines (api_token here).
+func TestScanReportsPathsHoldingB(t *testing.T) {
+	const lines = "LINE1=one\nLINE2=two\nLINE3=three\nLINE4=four\nLINE5=five\n"
+	repo := initTestRepo(t)
+	commitFiles(t, repo, map[string]string{
+		"web/.env":     "DB_PASSWORD=WebValue1111\n",
+		"lib/b/x.env":  "DB_PASSWORD=LibValue1111\n",
+		"plan b/x.env": "DB_PASSWORD=PlanValue111\n",
+		"old b/a.env":  lines + "DB_PASSWORD=OldValue1111\n",
+		"hunk.env":     "++ b/other.env\n++\"api_token\": \"Plus9Value99\"\nDB_PASSWORD=Hunk1Value77\n",
+	}, "add env files")
+	gitRun(t, repo, "mv", "old b/a.env", "new.env")
+	commitFiles(t, repo, map[string]string{"new.env": lines + "DB_PASSWORD=NewValue2222\n"}, "rename and rotate")
+	want := []struct{ file, key, value string }{
+		{"web/.env", "DB_PASSWORD", "WebValue1111"},
+		{"lib/b/x.env", "DB_PASSWORD", "LibValue1111"},
+		{"plan b/x.env", "DB_PASSWORD", "PlanValue111"},
+		{"old b/a.env", "DB_PASSWORD", "OldValue1111"},
+		{"new.env", "DB_PASSWORD", "NewValue2222"},
+		{"hunk.env", "DB_PASSWORD", "Hunk1Value77"},
+		{"hunk.env", "api_token", "Plus9Value99"},
+	}
+	s := New(config.DefaultConfig())
+
+	res := mustScan(t, s, repo)
+	entries := scanStreamEntries(t, s, repo)
+	for _, w := range want {
+		if !hasValue(findSecret(res, w.file, w.key), w.value) {
+			t.Errorf("Scan: %s=%s not found under %q; secrets: %+v", w.key, w.value, w.file, res.Secrets)
+		}
+		if !hasEntry(entries, w.file, w.key, w.value) {
+			t.Errorf("ScanStream: %s=%s not found under %q; entries: %+v", w.key, w.value, w.file, entries)
+		}
+	}
+	// Nothing else: no secret under a wrong path.
+	if len(res.Secrets) != len(want) {
+		t.Errorf("Scan: %d secrets, want %d: %+v", len(res.Secrets), len(want), res.Secrets)
+	}
+	if len(entries) != len(want) {
+		t.Errorf("ScanStream: %d entries, want %d: %+v", len(entries), len(want), entries)
 	}
 }

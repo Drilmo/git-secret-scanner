@@ -227,14 +227,35 @@ def _c_unquote(quoted: str) -> Optional[str]:
     return bytes(raw).decode("utf-8", errors="replace")
 
 
+def _same_sides_path(rest: str) -> Optional[str]:
+    """Return p when rest is "a/" + p + " b/" + p, the end of the "diff --git"
+    header of a file that keeps its path, or None. Both sides have the same
+    length, so the middle of rest is the one place where they can split."""
+    n, odd = divmod(len(rest) - len("a/ b/"), 2)
+    if n <= 0 or odd or not rest.startswith("a/"):
+        return None
+    path = rest[2:2 + n]
+    if rest[2 + n:5 + n] != " b/" or rest[5 + n:] != path:
+        return None
+    return path
+
+
 def _parse_diff_path(line: str) -> Optional[str]:
     """Return the path of a "diff --git" header line, or None when it has none.
 
     The path is read from the "b/" side. git quotes a path that holds a
     double quote, a backslash or a control character (a tab...), even with
     core.quotePath=false: the header is then 'diff --git "a/x" "b/x"' and the
-    path is C-unquoted. A header with no quoted "b/" side is read up to the
-    end of the line from the first " b/".
+    path is C-unquoted. Otherwise the header is 'diff --git a/<old> b/<new>',
+    and a path may hold " b/" itself (plan b/x.env). When old and new are the
+    same, the path is the one for which both halves match (_same_sides_path):
+    both sides have the same length, so only the middle split can match, and
+    git apply reaches the same answer by trying each space. Otherwise (a
+    rename or a copy) it is read up to the end of the line from the first
+    " b/", which is wrong when the old path holds " b/": the "+++ " line that
+    follows corrects it (_parse_new_path). A rename can also match
+    _same_sides_path (q -> 'q b/q b/q' prints 'a/q b/q b/q b/q', read as
+    'q b/q'); its "+++ " line corrects it too.
     """
     idx = line.find(' "b/')
     if idx != -1:
@@ -242,8 +263,35 @@ def _parse_diff_path(line: str) -> Optional[str]:
         if path is None or len(path) <= len("b/"):
             return None
         return path[len("b/"):]
+    if line.startswith("diff --git "):
+        path = _same_sides_path(line[len("diff --git "):])
+        if path is not None:
+            return path
     match = re.search(r" b/(.+)$", line)
     return match.group(1) if match else None
+
+
+def _parse_new_path(line: str) -> Optional[str]:
+    """Return the path of the "+++ " line of a diff header, or None for a
+    deleted file (+++ /dev/null) or a line that cannot be read.
+
+    git prints this line after the "diff --git" one and before the first
+    hunk of every file that has a hunk, so it names the file of every "+"
+    line, renamed or not, whatever the header holds. git ends it with a tab
+    when the path holds a space ('+++ b/plan b/x.env\\t'); an unquoted path
+    cannot hold a tab, which git would quote. A quoted path is C-unquoted as
+    in _parse_diff_path.
+    """
+    name = line[len("+++ "):]
+    if name.endswith("\t"):
+        name = name[:-1]
+    if name.startswith('"'):
+        name = _c_unquote(name)
+        if name is None:
+            return None
+    if not name.startswith("b/") or len(name) <= len("b/"):
+        return None
+    return name[len("b/"):]
 
 
 # Scanner Class
@@ -432,6 +480,10 @@ class Scanner:
                 env=_git_log_env(keyword, self.config.settings.case_sensitive),
             ) as process:
                 current_file = None
+                # From a "diff --git" line to the first hunk ("@@") of its
+                # file. A "+++ " line there gives the path; in a hunk it is
+                # an added line that starts with "++".
+                in_header = False
                 current_commit = None
                 current_author = None
                 current_date = None
@@ -449,6 +501,7 @@ class Scanner:
                         # A new commit: the file of the previous one no longer
                         # applies, whatever its first diff header looks like.
                         current_file = None
+                        in_header = False
 
                     # Parse file path
                     elif line.startswith("diff --git"):
@@ -456,9 +509,16 @@ class Scanner:
                         # "+" lines that follow belong to no known file, not
                         # to the previous one.
                         current_file = _parse_diff_path(line)
+                        in_header = True
+
+                    elif in_header and line.startswith("+++ "):
+                        current_file = _parse_new_path(line)
+
+                    elif line.startswith("@@"):
+                        in_header = False
 
                     # Parse content lines
-                    elif line.startswith("+") and not line.startswith("+++"):
+                    elif line.startswith("+"):
                         if current_file and self._keyword_in_line(keyword, line):
                             content = line[1:]  # Remove leading +
 
@@ -619,6 +679,7 @@ class Scanner:
                 env=_git_log_env(keyword, self.config.settings.case_sensitive),
             ) as process:
                 current_file = None
+                in_header = False  # see _search_keyword
                 current_commit = None
                 current_author = None
                 current_date = None
@@ -635,11 +696,19 @@ class Scanner:
                         # A new commit: forget the previous commit's file
                         # (see _search_keyword).
                         current_file = None
+                        in_header = False
 
                     elif line.startswith("diff --git"):
                         current_file = _parse_diff_path(line)
+                        in_header = True
 
-                    elif line.startswith("+") and not line.startswith("+++"):
+                    elif in_header and line.startswith("+++ "):
+                        current_file = _parse_new_path(line)
+
+                    elif line.startswith("@@"):
+                        in_header = False
+
+                    elif line.startswith("+"):
                         if current_file and self._keyword_in_line(keyword, line):
                             content = line[1:]
 
@@ -711,6 +780,11 @@ class Scanner:
 
                 # Skip binary files
                 if any(filename.endswith(ext) for ext in self.config.exclude_binary_extensions):
+                    continue
+
+                # Only a regular file, or a link to one, is read: a FIFO would
+                # block the open and a device such as /dev/zero has no end.
+                if not os.path.isfile(file_path):
                     continue
 
                 # Skip large files
@@ -786,6 +860,11 @@ class Scanner:
                         continue
 
                     if any(filename.endswith(ext) for ext in self.config.exclude_binary_extensions):
+                        continue
+
+                    # Only a regular file, or a link to one, is read: a FIFO would
+                    # block the open and a device such as /dev/zero has no end.
+                    if not os.path.isfile(file_path):
                         continue
 
                     try:
