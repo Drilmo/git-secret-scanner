@@ -34,105 +34,134 @@
   "keywords": [
     {
       "name": "password",
-      "patterns": ["password", "passwd", "pwd"],
+      "patterns": ["password", "passwd", "pwd", "pass", "mot_de_passe"],
       "description": "Mots de passe"
     },
     {
       "name": "secret",
-      "patterns": ["secret", "client_secret", "client.secret", "app_secret"],
+      "patterns": ["secret", "client_secret", "app_secret", "api_secret"],
       "description": "Secrets d'application"
     },
     {
       "name": "api_key",
-      "patterns": ["api_key", "apikey", "api.key", "api-key"],
+      "patterns": ["api_key", "apikey", "api-key"],
       "description": "Clés d'API"
     },
     {
       "name": "token",
-      "patterns": ["token", "access_token", "auth_token", "bearer_token", "refresh_token"],
+      "patterns": ["token", "access_token", "auth_token", "bearer"],
       "description": "Tokens d'authentification"
     },
     {
-      "name": "private_key",
-      "patterns": ["private_key", "privatekey", "private.key"],
-      "description": "Clés privées"
-    },
-    {
       "name": "credentials",
-      "patterns": ["credentials", "credential"],
+      "patterns": ["credential", "credentials", "auth"],
       "description": "Identifiants"
     },
     {
+      "name": "private_key",
+      "patterns": ["private_key", "privatekey", "private-key", "rsa_private"],
+      "description": "Clés privées"
+    },
+    {
       "name": "connection_string",
-      "patterns": ["connection_string", "connectionstring", "conn_str"],
+      "patterns": ["connection_string", "connectionstring", "conn_str", "database_url", "db_url"],
       "description": "Chaînes de connexion"
     },
     {
-      "name": "database",
-      "patterns": ["db_password", "db_pass", "database_password", "mysql_pwd", "postgres_password"],
-      "description": "Mots de passe de base de données"
+      "name": "oauth",
+      "patterns": ["oauth", "client_id", "client_secret", "refresh_token"],
+      "description": "OAuth credentials"
+    },
+    {
+      "name": "aws",
+      "patterns": ["aws_access_key", "aws_secret", "aws_key"],
+      "description": "AWS credentials"
     },
     {
       "name": "encryption",
-      "patterns": ["encryption_key", "encrypt_key", "aes_key", "signing_key"],
+      "patterns": ["encryption_key", "encrypt_key", "aes_key", "cipher"],
       "description": "Clés de chiffrement"
-    },
-    {
-      "name": "oauth",
-      "patterns": ["oauth_secret", "oauth_token", "client_id"],
-      "description": "OAuth credentials"
     }
   ],
 
   "ignoredValues": [
     "<empty>",
+    "<none>",
+    "<null>",
     "null",
+    "nil",
     "undefined",
     "none",
     "N/A",
     "${",
     "{{",
-    "CHANGE_ME",
-    "YOUR_",
-    "xxx",
-    "***",
+    "%s",
+    "<value>",
+    "<your_",
+    "[your_",
     "PLACEHOLDER",
+    "your_",
+    "YOUR_",
+    "example",
+    "EXAMPLE",
+    "sample",
+    "xxx",
+    "XXX",
+    "***",
+    "----",
+    "____",
+    "***REMOVED***",
+    "REMOVED",
+    "REDACTED",
+    "HIDDEN",
+    "MASKED",
+    "changeme",
+    "CHANGEME",
+    "change_me",
     "TODO",
     "FIXME",
-    "example",
-    "test",
-    "dummy",
-    "fake",
-    "sample"
+    "default",
+    "DEFAULT"
   ],
 
   "ignoredFiles": [
     "*.md",
     "*.txt",
+    "*.rst",
     "*.lock",
-    "package-lock.json",
-    "yarn.lock",
-    "*.min.js",
-    "*.min.css",
+    "*.go",
+    "*.js",
+    "*.ts",
+    "*.jsx",
+    "*.tsx",
+    "*.py",
+    "*.java",
+    "*.rb",
+    "*.php",
+    "*.c",
+    "*.cpp",
+    "*.h",
+    "*.cs",
+    "*.swift",
+    "*.kt",
+    "*.rs",
+    "*.scala",
+    "*.json",
+    "*.jsonl",
     "node_modules/**",
     "vendor/**",
-    ".git/**"
+    ".git/**",
+    "*.min.js",
+    "*.min.css"
   ],
 
   "excludeBinaryExtensions": [
     ".jar",
     ".war",
-    ".ear",
     ".zip",
     ".tar",
     ".gz",
-    ".7z",
     ".rar",
-    ".bin",
-    ".exe",
-    ".dll",
-    ".so",
-    ".dylib",
     ".png",
     ".jpg",
     ".jpeg",
@@ -144,16 +173,14 @@
     ".docx",
     ".xls",
     ".xlsx",
-    ".ppt",
-    ".pptx",
-    ".mp3",
-    ".mp4",
-    ".avi",
-    ".mov",
-    ".ttf",
-    ".woff",
-    ".woff2",
-    ".eot"
+    ".exe",
+    ".dll",
+    ".so",
+    ".dylib",
+    ".class",
+    ".pyc",
+    ".o",
+    ".a"
   ],
 
   "settings": {

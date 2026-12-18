@@ -266,7 +266,7 @@ def default_config() -> Config:
             ),
             ExtractionPattern(
                 name="yaml_colon",
-                pattern=r"^\s*([a-zA-Z_][\w._-]*)\s*:\s+['\"]?([^'\"\n=]+)['\"]?\s*$",
+                pattern=r"""^\s*([a-zA-Z_][\w._-]*)\s*:\s+['"]?([^'"\n=]+)['"]?\s*$""",
                 value_group=2,
                 description="YAML key: value format",
             ),
@@ -278,7 +278,7 @@ def default_config() -> Config:
             ),
             ExtractionPattern(
                 name="export_env",
-                pattern=r"^\s*export\s+([A-Z_][A-Z0-9_]*)\s*=\s*['\"]?([^'\"\n]+)['\"]?",
+                pattern=r"""^\s*export\s+([A-Z_][A-Z0-9_]*)\s*=\s*['"]?([^'"\n]+)['"]?""",
                 value_group=2,
                 description="Shell export KEY=value format",
             ),
