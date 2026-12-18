@@ -10,8 +10,8 @@ import unittest
 import warnings
 from unittest import mock
 
-from gitsecret.config import default_config
-from gitsecret.scanner import Scanner, ScanOptions, _instant
+from gitsecret.config import KeywordGroup, default_config
+from gitsecret.scanner import Scanner, ScanOptions, _escape_ere, _git_log_env, _instant
 
 # Captured at import time so the recording subclass below always derives from
 # the real class, even while subprocess.Popen is patched.
@@ -141,12 +141,22 @@ class GitLogCmdTest(unittest.TestCase):
     def test_single_separator_and_case_insensitive(self):
         cfg = default_config()
         cmd = Scanner(cfg)._git_log_cmd("password", "--all")
-        self.assertIn("-Spassword", cmd)
+        self.assertIn("-Gpassword", cmd)
+        self.assertFalse([a for a in cmd if a.startswith("-S")], cmd)
         self.assertIn("-i", cmd)
         self.assertLess(cmd.index("-i"), cmd.index("--"))
         self.assertEqual(cmd.count("--"), 1)
         after = cmd[cmd.index("--") + 1:]
         self.assertEqual(after, [":!*" + e for e in cfg.exclude_binary_extensions])
+
+    def test_quote_path_disabled_before_log(self):
+        cmd = Scanner(default_config())._git_log_cmd("password", "--all")
+        self.assertEqual(["git", "-c", "core.quotePath=false", "log", "--all"], cmd[:5])
+
+    def test_keyword_escaped_for_extended_regex(self):
+        cmd = Scanner(default_config())._git_log_cmd("api.key", "--all")
+        self.assertIn(r"-Gapi\.key", cmd)
+        self.assertNotIn("-Gapi.key", cmd)
 
     def test_no_i_when_case_sensitive(self):
         cfg = default_config()
@@ -160,6 +170,12 @@ class GitLogCmdTest(unittest.TestCase):
         cmd = Scanner(cfg)._git_log_cmd("password", "--all")
         self.assertNotIn("--", cmd)
 
+    def test_git_log_env_forces_c_locale(self):
+        with mock.patch.dict(os.environ, {"LC_ALL": "en_US.UTF-8", "GITSECRET_KEPT": "1"}):
+            env = _git_log_env()
+        self.assertEqual("C", env["LC_ALL"])
+        self.assertEqual("1", env["GITSECRET_KEPT"])
+
 
 class KeywordInLineTest(unittest.TestCase):
     def test_keyword_in_line(self):
@@ -167,6 +183,23 @@ class KeywordInLineTest(unittest.TestCase):
         self.assertTrue(Scanner(cfg)._keyword_in_line("password", "+DB_PASSWORD=x"))
         cfg.settings.case_sensitive = True
         self.assertFalse(Scanner(cfg)._keyword_in_line("password", "+DB_PASSWORD=x"))
+
+
+class EscapeEreTest(unittest.TestCase):
+    def test_escapes_only_ere_special_characters(self):
+        cases = {
+            "password": "password",
+            "api-key": "api-key",
+            "api.key": r"api\.key",
+            "a\\b": r"a\\b",
+            "x.[()*+?{|^$y": r"x\.\[\(\)\*\+\?\{\|\^\$y",
+            "a]b}c": "a]b}c",
+            "cl\u00e9<>_/#&~ ": "cl\u00e9<>_/#&~ ",
+            "": "",
+        }
+        for text, want in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(want, _escape_ere(text))
 
 
 def _has_secret(result, file, key, value):
@@ -405,16 +438,19 @@ class NonUtf8HistoryTest(_TempRepoMixin, unittest.TestCase):
 
     def setUp(self):
         self.init_repo()
-        # First commit adds a latin-1 file. git log -S only lists commits that
-        # change the keyword count, so that commit alone never reaches the
-        # scanner: the second commit adds .env and also, to the latin-1 file,
-        # a non-UTF-8 line holding the whole .env line, so that any keyword
-        # that lists this commit also prints the bad byte. git writes a
-        # commit's diffs sorted by path, and ".abc-latin1.txt" sorts before
-        # ".env": the non-UTF-8 byte is always printed before the DB_PASSWORD
-        # line, whatever the size of the pipe reads. Without the fix the scan
-        # then fails deterministically before reaching DB_PASSWORD. (*.txt is
-        # an ignored file, so the latin-1 line itself is not reported.)
+        # First commit adds a latin-1 file. git log -G only lists commits
+        # that add or remove a line matching the keyword, so that commit
+        # alone never reaches the scanner: the second commit adds .env and
+        # also, to the latin-1 file, a non-UTF-8 line holding the whole .env
+        # line, so that any keyword that lists .env also prints that file
+        # (-G prints only the matching files of a commit) and its bad byte.
+        # git writes a commit's diffs sorted by path, and ".abc-latin1.txt"
+        # sorts before ".env": the non-UTF-8 byte is always printed before
+        # the DB_PASSWORD line, whatever the size of the pipe reads. Without
+        # the fix the scan then fails deterministically before reaching
+        # DB_PASSWORD. (*.txt is an ignored file, so the latin-1 line itself
+        # is not reported. Its byte comes before the keyword: without
+        # LC_ALL=C, macOS git -G would skip that line, see _git_log_env.)
         self.commit_files({".abc-latin1.txt": b"caf\xe9\n"}, "add latin-1 file")
         self.commit_files(
             {
@@ -445,14 +481,15 @@ class NonUtf8HistoryTest(_TempRepoMixin, unittest.TestCase):
 @unittest.skipIf(shutil.which("git") is None, "git not available")
 class ValueHistoryTest(_TempRepoMixin, unittest.TestCase):
     """Like the Go scanner, a key keeps every value it had in history, and
-    ignored values such as changeme are dropped."""
+    ignored values such as changeme are dropped. OLD -> NEW is a password
+    rotation: both values must be found."""
 
-    OLD = "Sup3rS3cret!"
-    # git log -S only lists commits that change how many times the keyword
-    # occurs: changing the value alone keeps the count of "password". The new
-    # value contains "Secret", so the second commit changes the count of the
-    # "secret" keyword and the history scan sees it.
-    NEW = "N3wSecretValue"
+    # The second commit only changes the value: "password" and "secret"
+    # occur once before and once after it. git log -S only lists commits
+    # that change how many times the keyword occurs and never saw NEW;
+    # git log -G lists the commits adding or removing a matching line.
+    OLD = "Old1Secret!"
+    NEW = "New2Secret!"
 
     def setUp(self):
         self.init_repo()
@@ -522,6 +559,169 @@ class ValueHistoryTest(_TempRepoMixin, unittest.TestCase):
             any(e["key"] == "DB_PASSWORD" for e in entries),
             "changeme not ignored, entries: %r" % (entries,),
         )
+
+
+@unittest.skipIf(shutil.which("git") is None, "git not available")
+class NonAsciiPathTest(_TempRepoMixin, unittest.TestCase):
+    """By default git C-quotes a non-ASCII path in "diff --git" lines (a
+    quoted name with octal escapes), which the " b/" parser missed: the
+    scanner passes -c core.quotePath=false."""
+
+    NAME = "\u00e9.env"  # é.env, NFC
+
+    def setUp(self):
+        self.init_repo()
+        self.commit_files({self.NAME: ENV_CONTENT.encode()}, "add accented env")
+        self.scanner = Scanner(default_config())
+
+    def test_full_scan_reports_unquoted_path(self):
+        result = self.scanner.scan(self.repo, ScanOptions())
+        self.assertTrue(
+            _has_secret(result, self.NAME, "DB_PASSWORD", "Sup3rS3cret!"),
+            "secrets: %r" % (result.secrets,),
+        )
+
+    def test_stream_scan_reports_unquoted_path(self):
+        out = self.out_path()
+        self.scanner.scan_stream(self.repo, out, ScanOptions())
+        entries = _read_jsonl(out)
+        self.assertTrue(
+            _has_entry(entries, self.NAME, "DB_PASSWORD", "Sup3rS3cret!"),
+            "entries: %r" % (entries,),
+        )
+
+
+@unittest.skipIf(shutil.which("git") is None, "git not available")
+class DottedKeywordTest(_TempRepoMixin, unittest.TestCase):
+    """The "." of the keyword api.key is not "any character". The "+" line
+    filter already drops apiXkey=... lines from the results, so only the git
+    command shows the difference: unescaped, git log -G would also list the
+    apiXkey commit."""
+
+    def setUp(self):
+        self.init_repo()
+        self.commit_files({"other.env": b"apiXkey=Zzz1value1234\n"}, "commit 1")
+        self.commit_files({".env": b"api.key=Zzz2value5678\n"}, "commit 2")
+        cfg = default_config()
+        cfg.keywords = [KeywordGroup(name="dotted", patterns=["api.key"], description="")]
+        self.scanner = Scanner(cfg)
+
+    def test_git_log_skips_line_where_dot_is_another_character(self):
+        proc = subprocess.run(
+            self.scanner._git_log_cmd("api.key", "--all"),
+            cwd=self.repo,
+            check=True,
+            capture_output=True,
+            text=True,
+            env=_git_log_env(),
+        )
+        self.assertIn("+api.key=Zzz2value5678", proc.stdout)
+        self.assertNotIn("apiXkey", proc.stdout)
+
+    def test_full_scan_reports_only_the_literal_key(self):
+        result = self.scanner.scan(self.repo, ScanOptions())
+        self.assertTrue(
+            _has_secret(result, ".env", "api.key", "Zzz2value5678"),
+            "secrets: %r" % (result.secrets,),
+        )
+        self.assertFalse(
+            any(s.key == "apiXkey" for s in result.secrets),
+            "secrets: %r" % (result.secrets,),
+        )
+
+    def test_stream_scan_reports_only_the_literal_key(self):
+        out = self.out_path()
+        self.scanner.scan_stream(self.repo, out, ScanOptions())
+        entries = _read_jsonl(out)
+        self.assertTrue(
+            _has_entry(entries, ".env", "api.key", "Zzz2value5678"),
+            "entries: %r" % (entries,),
+        )
+        self.assertFalse(
+            any(e["key"] == "apiXkey" for e in entries), "entries: %r" % (entries,)
+        )
+
+
+@unittest.skipIf(shutil.which("git") is None, "git not available")
+class NonUtf8KeywordLineTest(_TempRepoMixin, unittest.TestCase):
+    """A keyword after a non-UTF-8 byte on the same line must be found.
+    Under a UTF-8 locale, git log -G on macOS skips such a line (git -S did
+    not); the scanner runs git with LC_ALL=C. Where en_US.UTF-8 is missing,
+    or with glibc, the test passes without the fix."""
+
+    def setUp(self):
+        self.init_repo()
+        patcher = mock.patch.dict(os.environ, {"LC_ALL": "en_US.UTF-8"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.commit_files({".env": b"NOTE=caf\xe9 password Latin1Value\n"}, "add latin-1 line")
+        self.scanner = Scanner(default_config())
+
+    def test_full_scan_finds_keyword_after_non_utf8_byte(self):
+        result = self.scanner.scan(self.repo, ScanOptions())
+        found = [s for s in result.secrets if s.file == ".env" and s.key == "NOTE"]
+        self.assertEqual(1, len(found), "secrets: %r" % (result.secrets,))
+        self.assertTrue(
+            any(h.value.endswith("Latin1Value") for h in found[0].history),
+            "history: %r" % (found[0].history,),
+        )
+
+    def test_stream_scan_finds_keyword_after_non_utf8_byte(self):
+        out = self.out_path()
+        self.scanner.scan_stream(self.repo, out, ScanOptions())
+        entries = _read_jsonl(out)
+        self.assertTrue(
+            any(
+                e["file"] == ".env" and e["key"] == "NOTE"
+                and e["value"].endswith("Latin1Value")
+                for e in entries
+            ),
+            "entries: %r" % (entries,),
+        )
+
+
+@unittest.skipIf(shutil.which("git") is None, "git not available")
+class ScanBothMergeTest(_TempRepoMixin, unittest.TestCase):
+    """Like the Go ScanBoth, scan_both merges a key found in history and in
+    the working tree into one Secret holding the values of both."""
+
+    OLD = "Old1Secret!"
+    NEW = "New2Secret!"
+
+    def setUp(self):
+        self.init_repo()
+        self.scanner = Scanner(default_config())
+        self.commit_files({".env": ("DB_PASSWORD=%s\n" % self.OLD).encode()}, "add env")
+
+    def db_password(self, result):
+        found = [s for s in result.secrets if s.file == ".env" and s.key == "DB_PASSWORD"]
+        self.assertEqual(1, len(found), "secrets: %r" % (result.secrets,))
+        return found[0]
+
+    def test_history_value_and_current_value_share_the_key(self):
+        # Changed in the working tree, not committed: OLD is only in
+        # history, NEW only in the working tree.
+        with open(os.path.join(self.repo, ".env"), "w") as f:
+            f.write("DB_PASSWORD=%s\n" % self.NEW)
+
+        result = self.scanner.scan_both(self.repo, ScanOptions())
+        secret = self.db_password(result)
+        self.assertEqual([self.OLD, self.NEW], [h.value for h in secret.history])
+        self.assertEqual(2, secret.change_count)
+        self.assertEqual(1, len(secret.history[0].commits))
+        self.assertEqual(1, secret.total_occurrences)
+        self.assertEqual(["Test"], secret.authors)
+        self.assertEqual(1, result.secrets_found)
+        self.assertEqual(2, result.total_values)
+
+    def test_value_in_history_and_current_keeps_its_commits(self):
+        result = self.scanner.scan_both(self.repo, ScanOptions())
+        secret = self.db_password(result)
+        self.assertEqual([self.OLD], [h.value for h in secret.history])
+        self.assertEqual(1, secret.change_count)
+        self.assertEqual(1, len(secret.history[0].commits))
+        self.assertEqual(["Test"], secret.history[0].authors)
+        self.assertEqual(1, result.total_values)
 
 
 class InstantTest(unittest.TestCase):

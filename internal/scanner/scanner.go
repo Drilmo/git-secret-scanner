@@ -17,13 +17,13 @@ import (
 
 // Secret represents a found secret
 type Secret struct {
-	File             string         `json:"file"`
-	Key              string         `json:"key"`
-	Type             string         `json:"type"`
-	ChangeCount      int            `json:"changeCount"`
-	TotalOccurrences int            `json:"totalOccurrences"`
-	Authors          []string       `json:"authors"`
-	History          []SecretValue  `json:"history"`
+	File             string        `json:"file"`
+	Key              string        `json:"key"`
+	Type             string        `json:"type"`
+	ChangeCount      int           `json:"changeCount"`
+	TotalOccurrences int           `json:"totalOccurrences"`
+	Authors          []string      `json:"authors"`
+	History          []SecretValue `json:"history"`
 }
 
 // SecretValue represents a specific value of a secret
@@ -164,32 +164,90 @@ type valueData struct {
 	lastSeen  time.Time
 }
 
-// pickaxeArgs returns the git log pickaxe arguments for keyword.
-// git log -S is case-sensitive; -i (--regexp-ignore-case) makes it
+// Output formats of the history scans: searchKeyword (Full) parses
+// COMMIT_START| lines, streamKeyword (Stream) COMMIT| lines.
+const (
+	fullLogFormat   = "--pretty=format:COMMIT_START|%H|%an|%aI"
+	streamLogFormat = "--pretty=format:COMMIT|%H|%an|%aI"
+)
+
+// ereSpecialChars are the POSIX extended regex special characters. Before
+// one of them a backslash makes it literal; before any other character its
+// meaning is undefined, and GNU regex reads \< \> \b \w and others as
+// operators. regexp.QuoteMeta is not used for that reason: it also escapes
+// ] and }, which are ordinary characters in an ERE.
+const ereSpecialChars = `\.[()*+?{|^$`
+
+// escapeERE returns a POSIX extended regex that matches s literally.
+// The special characters are ASCII and no byte of a multi-byte UTF-8
+// sequence is ASCII, so s is walked byte by byte and kept unchanged apart
+// from the added backslashes.
+func escapeERE(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if strings.IndexByte(ereSpecialChars, s[i]) >= 0 {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+// pickaxeArgs returns the git log arguments that keep the commits adding or
+// removing a line that contains keyword.
+//
+// -G, not -S: -S only keeps the commits that change how many times keyword
+// occurs, so replacing DB_PASSWORD=old by DB_PASSWORD=new was invisible.
+// -G keeps every commit with an added or removed line that matches, and
+// prints only the matching files of each commit. git always compiles the
+// -G pattern as a POSIX extended regex (--basic-regexp and
+// --extended-regexp only apply to --grep, --author and --committer), hence
+// escapeERE and no flavour option. -i (--regexp-ignore-case) makes it
 // honour Settings.CaseSensitive == false like the line filter does.
 func (s *Scanner) pickaxeArgs(keyword string) []string {
-	args := []string{fmt.Sprintf("-S%s", keyword)}
+	args := []string{"-G" + escapeERE(keyword)}
 	if !s.config.Settings.CaseSensitive {
 		args = append(args, "-i")
 	}
 	return args
 }
 
-func (s *Scanner) searchKeyword(repoPath, keyword, branch string, index map[string]*secretData, mu *sync.Mutex) int {
-	args := []string{"log", branch}
+// gitLogArgs returns the arguments of the git command that prints, with
+// their diff, the commits of branch adding or removing a line that contains
+// keyword. format is fullLogFormat or streamLogFormat.
+//
+// -c core.quotePath=false makes git print a non-ASCII path as it is
+// (é.env) instead of C-quoting it ("b/\303\251.env"), which the " b/"
+// parsers would miss. All exclusion pathspecs follow a single "--".
+func (s *Scanner) gitLogArgs(keyword, branch, format string) []string {
+	args := []string{"-c", "core.quotePath=false", "log", branch}
 	args = append(args, s.pickaxeArgs(keyword)...)
-	args = append(args, "--pretty=format:COMMIT_START|%H|%an|%aI", "-p")
-
-	// Add file exclusions (all pathspecs after single --)
+	args = append(args, format, "-p")
 	if len(s.config.ExcludeBinaryExtensions) > 0 {
 		args = append(args, "--")
 		for _, ext := range s.config.ExcludeBinaryExtensions {
 			args = append(args, fmt.Sprintf(":!*%s", ext))
 		}
 	}
+	return args
+}
 
-	cmd := exec.Command("git", args...)
+// gitLogCommand returns the command of gitLogArgs, to run in repoPath.
+//
+// LC_ALL=C: under a UTF-8 locale, git -G on macOS skips a changed line
+// holding a non-UTF-8 byte before the keyword (git -S did not). In the C
+// locale the regex matches bytes; -i then folds ASCII letters only, as
+// -S -i did.
+func (s *Scanner) gitLogCommand(repoPath, keyword, branch, format string) *exec.Cmd {
+	cmd := exec.Command("git", s.gitLogArgs(keyword, branch, format)...)
 	cmd.Dir = repoPath
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	return cmd
+}
+
+func (s *Scanner) searchKeyword(repoPath, keyword, branch string, index map[string]*secretData, mu *sync.Mutex) int {
+	cmd := s.gitLogCommand(repoPath, keyword, branch, fullLogFormat)
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -419,20 +477,7 @@ func (s *Scanner) ScanStream(repoPath, outputPath string, opts ScanOptions) (int
 }
 
 func (s *Scanner) streamKeyword(repoPath, keyword, branch string, file *os.File, seen map[string]bool) int {
-	args := []string{"log", branch}
-	args = append(args, s.pickaxeArgs(keyword)...)
-	args = append(args, "--pretty=format:COMMIT|%H|%an|%aI", "-p")
-
-	// Add file exclusions (all pathspecs after single --)
-	if len(s.config.ExcludeBinaryExtensions) > 0 {
-		args = append(args, "--")
-		for _, ext := range s.config.ExcludeBinaryExtensions {
-			args = append(args, fmt.Sprintf(":!*%s", ext))
-		}
-	}
-
-	cmd := exec.Command("git", args...)
-	cmd.Dir = repoPath
+	cmd := s.gitLogCommand(repoPath, keyword, branch, streamLogFormat)
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {

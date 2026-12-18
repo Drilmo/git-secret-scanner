@@ -147,6 +147,31 @@ def _instant(date: str) -> datetime:
     return parsed
 
 
+# POSIX extended regex special characters. Before one of them a backslash
+# makes it literal; before any other character its meaning is undefined, and
+# GNU regex reads \< \> \b \w and others as operators. re.escape is not used
+# for that reason: it also escapes "-", "#", "&", "~", "]", "}", spaces and
+# other characters that are ordinary in an ERE.
+_ERE_SPECIAL_CHARS = frozenset("\\.[()*+?{|^$")
+
+
+def _escape_ere(text: str) -> str:
+    """Return a POSIX extended regex that matches text literally (git log -G)."""
+    return "".join("\\" + ch if ch in _ERE_SPECIAL_CHARS else ch for ch in text)
+
+
+def _git_log_env() -> Dict[str, str]:
+    """Environment of the git log subprocess: os.environ with LC_ALL=C.
+
+    Under a UTF-8 locale, git -G on macOS skips a changed line that holds a
+    non-UTF-8 byte before the keyword (git -S did not). In the C locale the
+    regex matches bytes; -i then folds ASCII letters only, as -S -i did.
+    """
+    env = dict(os.environ)
+    env["LC_ALL"] = "C"
+    return env
+
+
 # Scanner Class
 
 class Scanner:
@@ -185,14 +210,26 @@ class Scanner:
         return None, None, False
 
     def _git_log_cmd(self, keyword: str, branch: str) -> List[str]:
-        """Build the git log pickaxe command for keyword.
+        """Build the git log command that prints, with their diff, the
+        commits adding or removing a line that contains keyword.
 
-        git log -S is case-sensitive: -i makes it honour
-        settings.case_sensitive == False. All exclusion pathspecs follow a
-        single "--": git reads a second "--" as a literal path and then
-        returns no commit.
+        -G, not -S: -S only lists commits that change how many times keyword
+        occurs, so replacing DB_PASSWORD=old by DB_PASSWORD=new was
+        invisible. -G lists every commit with an added or removed line that
+        matches, and prints only the matching files of each commit. git
+        always compiles the -G pattern as a POSIX extended regex
+        (--basic-regexp and --extended-regexp only apply to --grep, --author
+        and --committer), hence _escape_ere and no flavour option. -i makes
+        it honour settings.case_sensitive == False, like _keyword_in_line.
+
+        -c core.quotePath=false makes git print a non-ASCII path as it is
+        (é.env) instead of a quoted name with octal escapes, which the
+        " b/" parser would miss. All exclusion pathspecs follow a single
+        "--": git reads a second "--" as a literal path and then returns no
+        commit.
         """
-        cmd = ["git", "log", branch, f"-S{keyword}"]
+        cmd = ["git", "-c", "core.quotePath=false", "log", branch,
+               "-G" + _escape_ere(keyword)]
         if not self.config.settings.case_sensitive:
             cmd.append("-i")
         cmd.extend(["--pretty=format:COMMIT_START|%H|%an|%aI", "-p"])
@@ -208,7 +245,7 @@ class Scanner:
         return keyword.lower() in line.lower()
 
     def scan(self, repo_path: str, opts: ScanOptions) -> ScanResult:
-        """Full scan using git log -S per keyword with parallel processing.
+        """Full scan using git log -G per keyword (see _git_log_cmd) with parallel processing.
 
         Args:
             repo_path: Path to git repository
@@ -277,7 +314,7 @@ class Scanner:
         """Run git log for keyword and extract secrets.
 
         This method is called in parallel for each keyword. It:
-        1. Runs git log with pickaxe (-S) to find commits containing keyword
+        1. Runs git log -G (see _git_log_cmd) to find the commits adding or removing a line that contains keyword
         2. Parses output to extract file paths, commits, and content
         3. Uses regex patterns to extract key-value pairs
         4. Stores results in thread-safe shared index
@@ -293,6 +330,7 @@ class Scanner:
             # raised UnicodeDecodeError on the first non-UTF-8 byte, and the
             # except below then dropped the rest of the output. "replace"
             # turns such bytes into U+FFFD, as Go's json.Marshal does.
+            # LC_ALL=C: see _git_log_env.
             with subprocess.Popen(
                 git_cmd,
                 cwd=repo_path,
@@ -300,6 +338,7 @@ class Scanner:
                 stderr=subprocess.DEVNULL,
                 encoding="utf-8",
                 errors="replace",
+                env=_git_log_env(),
             ) as process:
                 current_file = None
                 current_commit = None
@@ -469,6 +508,7 @@ class Scanner:
             # fill up and block git. The with block closes the pipes and reaps
             # the process, also when parsing raises. Non-UTF-8 bytes become
             # U+FFFD instead of stopping the scan (see _search_keyword).
+            # LC_ALL=C: see _git_log_env.
             with subprocess.Popen(
                 git_cmd,
                 cwd=repo_path,
@@ -476,6 +516,7 @@ class Scanner:
                 stderr=subprocess.DEVNULL,
                 encoding="utf-8",
                 errors="replace",
+                env=_git_log_env(),
             ) as process:
                 current_file = None
                 current_commit = None
@@ -686,7 +727,18 @@ class Scanner:
                         continue
 
     def scan_both(self, repo_path: str, opts: ScanOptions) -> ScanResult:
-        """Combine current + history results.
+        """Combine current + history results, like the Go ScanBoth.
+
+        A (file, key) found in history and in the working tree is one Secret
+        whose history holds the values of both: the history values, oldest
+        first, then the values found only in the working tree. A value found
+        in both keeps its history entry (commits, authors, dates):
+        scan_current records no commit for its values, so keeping the
+        working-tree entry, as Go does, would drop them. Authors are merged
+        without duplicates, change_count is the number of values,
+        total_occurrences the number of commits over all values (as in
+        _build_secrets) and total_values the sum of change_count, like the
+        Go countTotalValues.
 
         Args:
             repo_path: Path to git repository
@@ -695,32 +747,36 @@ class Scanner:
         Returns:
             ScanResult combining both history and current findings
         """
-        # Scan history
-        result = self.scan(repo_path, opts)
-
-        # Scan current files
+        history_result = self.scan(repo_path, opts)
         current_result = self.scan_current(repo_path)
 
-        # Merge results
-        all_secrets = {}
-
-        for secret in result.secrets:
-            key = f"{secret.file}|{secret.key}"
-            all_secrets[key] = secret
+        merged: Dict[Tuple[str, str], Secret] = {}
+        for secret in history_result.secrets:
+            merged[(secret.file, secret.key)] = secret
 
         for secret in current_result.secrets:
-            key = f"{secret.file}|{secret.key}"
-            if key not in all_secrets:
-                all_secrets[key] = secret
+            existing = merged.get((secret.file, secret.key))
+            if existing is None:
+                merged[(secret.file, secret.key)] = secret
+                continue
+            known = {v.value for v in existing.history}
+            for secret_value in secret.history:
+                if secret_value.value not in known:
+                    existing.history.append(secret_value)
+                    known.add(secret_value.value)
+            for author in secret.authors:
+                if author not in existing.authors:
+                    existing.authors.append(author)
+            existing.change_count = len(existing.history)
+            existing.total_occurrences = sum(len(v.commits) for v in existing.history)
 
-        merged_secrets = list(all_secrets.values())
-        merged_secrets.sort(key=lambda s: (s.file, s.key))
+        merged_secrets = sorted(merged.values(), key=lambda s: (s.file, s.key))
 
         return ScanResult(
             repository=repo_path,
-            branch=opts.branch,
+            branch=f"{opts.branch} + current files",
             secrets_found=len(merged_secrets),
-            total_values=result.total_values + current_result.total_values,
+            total_values=sum(s.change_count for s in merged_secrets),
             secrets=merged_secrets,
             scan_date=datetime.now().isoformat()
         )
