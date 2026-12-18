@@ -281,12 +281,20 @@ If **Dry Run = No**, a second confirmation prompt appears:
 > git-filter-repo also removes the `origin` remote; the results screen shows how to add it back.
 > All collaborators will need to re-clone the repository.
 
-In the Go TUI, this confirmation lets git-filter-repo rewrite a repository that is not a fresh clone (`--force`). Before any history rewrite, the clean checks `git status`:
+In the Go TUI, this confirmation lets git-filter-repo rewrite a repository that is not a fresh clone (`--force`). Before any history rewrite, the clean checks the repository. It stops, and changes nothing, when:
 
-- If a tracked file that is **not** in the scan results has uncommitted changes (staged or not), the clean stops and changes nothing. Commit or undo those changes first. Untracked files, such as the scan results file, do not matter.
-- Uncommitted changes to files that **are** in the scan results are kept: they are set aside during the rewrite, then put back with the secrets replaced (staged changes come back unstaged).
+- the repository path is a subfolder: give the top level of the repository;
+- a tracked file has uncommitted changes (staged or not). With source **both**, files that are in the scan results are allowed (see below). Untracked files, such as the scan results file, do not matter;
+- a tracked file is marked assume-unchanged or skip-worktree, since `git status` hides its changes;
+- a merge, cherry-pick, revert or rebase is in progress, or a file has unresolved conflicts;
+- there are stash entries, which the rewrite would drop: apply or drop them first;
+- HEAD is detached and the tool is BFG or git-filter-branch, which would leave HEAD on the old commits.
+
+With source **both**, uncommitted changes to files that are in the scan results are kept: they are set aside during the rewrite, then put back with the secrets replaced (staged changes come back unstaged). Until they are back, a copy stays in `.git/gitsecret-setaside/`, so that an interrupted clean loses nothing; Ctrl+C is ignored while the clean runs.
 
 With source **both**, the history is rewritten first. The current files are cleaned only if that worked, and the clean reports a failure if a listed file still holds a secret afterwards.
+
+If a tool fails after it has rewritten some refs, the clean says so, and resets the index to the new HEAD. A bare repository, such as a `git clone --mirror` copy, can be cleaned too: only its history is rewritten, as it has no current files.
 
 ### Cleaning Tools
 
@@ -398,7 +406,7 @@ In the Go version, selecting a non-installed tool shows installation methods:
 | `Esc` | Go back / Cancel |
 | `Ctrl+E` | Open configuration (in Scan form) |
 | `Backspace` | Go up one directory (in file browser) |
-| `Ctrl+C` | Quit |
+| `Ctrl+C` | Quit (ignored while a clean runs) |
 
 ---
 

@@ -39,7 +39,7 @@ Go 1.23 single-binary CLI tool with an interactive TUI for scanning, analyzing, 
 
 1. **Scan**: User configures scan via TUI form → `scanner` runs `git log -G` per keyword (case-insensitive unless `caseSensitive`) → extracts key-value pairs using configurable regex patterns → outputs JSON or JSONL.
 2. **Analyze**: Reads scan output file → aggregates statistics → displays in TUI or exports CSV.
-3. **Clean**: Reads scan results → for history/both, refuses if tracked files outside the results have uncommitted changes (listed ones are set aside and put back) → rewrites git history with the selected tool (git-filter-repo gets `--force` once the TUI's confirmation is accepted) → only then replaces secret values in the listed current files, and fails if one still holds a secret.
+3. **Clean**: Reads scan results → for history/both, `checkCanRewrite` refuses, before touching anything, a subfolder path, uncommitted tracked changes (with source both, listed files are allowed: they are set aside, with a copy in `.git/gitsecret-setaside/`, and put back), assume-unchanged/skip-worktree files, a merge or rebase in progress, stash entries, and a detached HEAD with BFG/filter-branch; a bare repository skips the work-tree checks → rewrites git history with the selected tool (git-filter-repo gets `--force` once the TUI's confirmation is accepted) → only then replaces secret values in the listed current files, and fails if one still holds a secret.
 
 ### Configuration Resolution Order
 
