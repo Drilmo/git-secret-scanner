@@ -1,8 +1,6 @@
 package tui
 
 import (
-	"os/exec"
-
 	"github.com/charmbracelet/huh"
 )
 
@@ -187,25 +185,17 @@ func (m *Model) createCleanConfirmForm() *huh.Form {
 		huh.NewGroup(
 			huh.NewConfirm().
 				Title("⚠️  WARNING: This will rewrite git history!").
-				Description("This operation cannot be undone. Make sure you have a backup.\nAll collaborators will need to re-clone the repository.").
+				// Short lines: the form cuts them at about 80 columns.
+				Description("Every branch and tag is rewritten. This cannot be undone:\n" +
+					"make a copy of the repository first.\n" +
+					"A force push is needed afterwards:\n" +
+					"  git push --force --all && git push --force --tags\n" +
+					"git-filter-repo also removes the 'origin' remote; the results\n" +
+					"screen shows how to add it back.\n" +
+					"All collaborators will need to re-clone the repository.").
 				Affirmative("Yes, clean history").
 				Negative("Cancel").
 				Value(m.cleanConfirm),
 		),
 	).WithTheme(huh.ThemeDracula())
-}
-
-// Helper functions
-func hasFilterRepo() bool {
-	cmd := exec.Command("git", "filter-repo", "--version")
-	return cmd.Run() == nil
-}
-
-func hasBFG() bool {
-	cmd := exec.Command("bfg", "--version")
-	if cmd.Run() == nil {
-		return true
-	}
-	cmd = exec.Command("java", "-jar", "bfg.jar", "--version")
-	return cmd.Run() == nil
 }

@@ -2,7 +2,9 @@ package cleaner
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -16,10 +18,12 @@ import (
 
 // CleanOptions holds cleaning options
 type CleanOptions struct {
-	Tool       string          // auto, filter-repo, bfg, filter-branch
-	Source     string          // current, history, both
-	FilePaths  map[string]bool // Files to clean (only these files will be modified for current files)
-	DryRun     bool
+	Tool      string          // auto, filter-repo, bfg, filter-branch
+	Source    string          // current, history, both
+	FilePaths map[string]bool // Files to clean (only these files will be modified for current files)
+	DryRun    bool
+	// Force lets git-filter-repo rewrite a repository that is not a fresh
+	// clone (--force). The TUI sets it once the user has confirmed.
 	Force      bool
 	NoBackup   bool
 	OnProgress func(step, total int, message string)
@@ -37,6 +41,9 @@ type CleanResult struct {
 	BackupBranch   string
 	DryRun         bool
 	PreviewSecrets []string // First few secrets (masked) for preview
+	// OriginURL is the URL of the "origin" remote when the history rewrite
+	// removed it (git-filter-repo does), so that it can be added back.
+	OriginURL string
 }
 
 // Cleaner performs git history cleaning
@@ -130,53 +137,61 @@ func (c *Cleaner) Clean(repoPath string, secrets []string, opts CleanOptions) (*
 		}, nil
 	}
 
+	rewriteHistory := source == "history" || source == "both"
+	cleanFiles := source == "current" || source == "both"
+
+	// A history rewrite resets the tracked files. Before anything is
+	// touched, refuse to run over uncommitted changes, except in the files
+	// that the clean rewrites itself: those are set aside and put back.
+	var dirty []string
+	var originURL string
+	if rewriteHistory {
+		var err error
+		dirty, err = trackedChanges(repoPath)
+		if err != nil {
+			return &CleanResult{
+				Tool:    tool,
+				Source:  source,
+				Message: fmt.Sprintf("Cannot check the repository for uncommitted changes: %v", err),
+			}, nil
+		}
+		if outside := notInList(dirty, opts.FilePaths); len(outside) > 0 {
+			return &CleanResult{
+				Tool:    tool,
+				Source:  source,
+				Message: uncommittedMessage(outside),
+			}, nil
+		}
+		originURL = originRemoteURL(repoPath)
+	}
+
 	// Create backup unless disabled (only for history cleaning)
 	var backupBranch string
-	if !opts.NoBackup && (source == "history" || source == "both") {
+	if !opts.NoBackup && rewriteHistory {
 		backupBranch = fmt.Sprintf("backup-before-clean-%d", os.Getpid())
 		cmd := exec.Command("git", "branch", backupBranch)
 		cmd.Dir = repoPath
 		cmd.Run()
 	}
 
-	var result *CleanResult
-	var err error
-	var filesModified int
-
-	// Clean current files if needed
-	if source == "current" || source == "both" {
-		if opts.OnProgress != nil {
-			opts.OnProgress(1, 3, "Cleaning current files...")
-		}
-		filesModified, err = c.cleanCurrentFiles(repoPath, secrets, opts.FilePaths)
-		if err != nil {
-			return &CleanResult{
-				Success: false,
-				Source:  source,
-				Message: fmt.Sprintf("Failed to clean current files: %v", err),
-			}, nil
+	steps := 1
+	if rewriteHistory {
+		steps = 2
+		if cleanFiles {
+			steps = 3
 		}
 	}
 
-	// Clean git history if needed
-	if source == "history" || source == "both" {
+	result := &CleanResult{Success: true}
+	var filesModified int
+
+	// History first: the current files are only changed once it succeeded.
+	if rewriteHistory {
 		if opts.OnProgress != nil {
-			step := 1
-			if source == "both" {
-				step = 2
-			}
-			opts.OnProgress(step, 3, fmt.Sprintf("Cleaning git history using %s with %d patterns", tool, len(patterns)))
+			opts.OnProgress(1, steps, fmt.Sprintf("Cleaning git history using %s with %d patterns", tool, len(patterns)))
 		}
-
-		switch tool {
-		case "filter-repo":
-			result, err = c.cleanWithFilterRepo(repoPath, patterns, opts)
-		case "bfg":
-			result, err = c.cleanWithBFG(repoPath, secrets, opts)
-		default:
-			result, err = c.cleanWithFilterBranch(repoPath, patterns, opts)
-		}
-
+		var err error
+		result, err = c.rewriteHistory(repoPath, tool, secrets, patterns, dirty, opts)
 		if err != nil {
 			return nil, err
 		}
@@ -184,7 +199,7 @@ func (c *Cleaner) Clean(repoPath string, secrets []string, opts CleanOptions) (*
 		// Run git gc after history rewrite
 		if result.Success {
 			if opts.OnProgress != nil {
-				opts.OnProgress(3, 3, "Running git gc...")
+				opts.OnProgress(2, steps, "Running git gc...")
 			}
 			cmd := exec.Command("git", "reflog", "expire", "--expire=now", "--all")
 			cmd.Dir = repoPath
@@ -193,12 +208,32 @@ func (c *Cleaner) Clean(repoPath string, secrets []string, opts CleanOptions) (*
 			cmd = exec.Command("git", "gc", "--prune=now", "--aggressive")
 			cmd.Dir = repoPath
 			cmd.Run()
+		} else if cleanFiles {
+			result.Message += "\nCurrent files were not changed."
 		}
-	} else {
-		// Current files only - create simple success result
-		result = &CleanResult{
-			Success: true,
-			Message: fmt.Sprintf("Successfully cleaned %d files", filesModified),
+
+		if originURL != "" && originRemoteURL(repoPath) == "" {
+			result.OriginURL = originURL
+		}
+	}
+
+	if result.Success && cleanFiles {
+		if opts.OnProgress != nil {
+			opts.OnProgress(steps, steps, "Cleaning current files...")
+		}
+		var err error
+		filesModified, err = c.cleanCurrentFiles(repoPath, secrets, opts.FilePaths)
+		if err != nil {
+			result.Success = false
+			result.Message = fmt.Sprintf("Failed to clean current files: %v", err)
+		} else if left := filesWithSecrets(repoPath, secrets, opts.FilePaths); len(left) > 0 {
+			// git-filter-repo and BFG reset the tracked files: check what is
+			// left on disk instead of trusting the rewrite.
+			result.Success = false
+			result.Message = fmt.Sprintf("These files still contain secrets, clean them by hand: %s", strings.Join(left, ", "))
+			if rewriteHistory {
+				result.Message = fmt.Sprintf("Git history was rewritten with %s, but these files still contain secrets, clean them by hand: %s", tool, strings.Join(left, ", "))
+			}
 		}
 	}
 
@@ -343,35 +378,67 @@ func (c *Cleaner) cleanCurrentFiles(repoPath string, secrets []string, allowedFi
 	return filesModified, nil
 }
 
-func (c *Cleaner) cleanWithFilterRepo(repoPath string, patterns []string, opts CleanOptions) (*CleanResult, error) {
-	// Create replacements file
-	replacementsFile := fmt.Sprintf("/tmp/replacements-%d.txt", os.Getpid())
-	f, err := os.Create(replacementsFile)
+// rewriteHistory rewrites every branch and tag with tool. dirty lists the
+// tracked files with uncommitted changes, all of them in the clean's list.
+// Their content is set aside and the tracked files are reset to HEAD, so
+// that the tool sees a clean working tree: git filter-branch refuses any
+// other, and git-filter-repo --force would discard the changes. The content
+// is put back afterwards; when the rewrite fails, the index is put back too,
+// and the repository is as it was.
+func (c *Cleaner) rewriteHistory(repoPath, tool string, secrets, patterns, dirty []string, opts CleanOptions) (*CleanResult, error) {
+	kept, err := setAside(repoPath, dirty)
 	if err != nil {
+		return &CleanResult{
+			Message: fmt.Sprintf("Cannot set aside the uncommitted changes: %v. Nothing was changed.", err),
+		}, nil
+	}
+
+	var result *CleanResult
+	switch tool {
+	case "filter-repo":
+		result, err = c.cleanWithFilterRepo(repoPath, patterns, opts)
+	case "bfg":
+		result, err = c.cleanWithBFG(repoPath, secrets, opts)
+	default:
+		result, err = c.cleanWithFilterBranch(repoPath, patterns, opts)
+	}
+	if err != nil {
+		kept.restore(true)
 		return nil, err
 	}
 
-	for _, pattern := range patterns {
-		f.WriteString(fmt.Sprintf("regex:%s==>***REMOVED***\n", pattern))
+	if err := kept.restore(!result.Success); err != nil {
+		result.Success = false
+		result.Message += fmt.Sprintf("\nCould not put back the uncommitted changes of %s: %v", strings.Join(dirty, ", "), err)
 	}
-	f.Close()
+	return result, nil
+}
+
+func (c *Cleaner) cleanWithFilterRepo(repoPath string, patterns []string, opts CleanOptions) (*CleanResult, error) {
+	lines := make([]string, len(patterns))
+	for i, pattern := range patterns {
+		lines[i] = fmt.Sprintf("regex:%s==>***REMOVED***", pattern)
+	}
+	replacementsFile, err := writeTempFile("gitsecret-replacements-*.txt", lines)
+	if err != nil {
+		return nil, err
+	}
 	defer os.Remove(replacementsFile)
 
 	args := []string{"filter-repo", "--replace-text", replacementsFile}
 	if opts.Force {
 		args = append(args, "--force")
+		// When a previous run is more than a day old, filter-repo asks on
+		// stdin whether this run continues it, and fails without an answer:
+		// make it a new run.
+		if ran, err := gitPath(repoPath, "filter-repo/already_ran"); err == nil {
+			os.Remove(ran)
+		}
 	}
 
-	cmd := exec.Command("git", args...)
-	cmd.Dir = repoPath
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-
-	if err := cmd.Run(); err != nil {
-		return &CleanResult{
-			Success: false,
-			Message: fmt.Sprintf("git-filter-repo failed: %v", err),
-		}, nil
+	out, err := runTool(repoPath, nil, "git", args...)
+	if err != nil {
+		return toolFailure("git-filter-repo", err, out), nil
 	}
 
 	return &CleanResult{
@@ -381,28 +448,29 @@ func (c *Cleaner) cleanWithFilterRepo(repoPath string, patterns []string, opts C
 }
 
 func (c *Cleaner) cleanWithBFG(repoPath string, secrets []string, opts CleanOptions) (*CleanResult, error) {
-	// Create replacements file
-	replacementsFile := fmt.Sprintf("/tmp/bfg-replacements-%d.txt", os.Getpid())
-	f, err := os.Create(replacementsFile)
+	replacementsFile, err := writeTempFile("gitsecret-bfg-*.txt", secrets)
+	if err != nil {
+		return nil, err
+	}
+	defer os.Remove(replacementsFile)
+
+	absRepo, err := filepath.Abs(repoPath)
 	if err != nil {
 		return nil, err
 	}
 
-	for _, secret := range secrets {
-		f.WriteString(secret + "\n")
+	// --no-blob-protection: by default BFG leaves the files of the HEAD
+	// commit as they are, so the secrets would stay in the last commit.
+	out, err := runTool(repoPath, nil, "bfg", "--no-blob-protection", "--replace-text", replacementsFile, absRepo)
+	if err != nil {
+		return toolFailure("BFG", err, out), nil
 	}
-	f.Close()
-	defer os.Remove(replacementsFile)
 
-	cmd := exec.Command("bfg", "--replace-text", replacementsFile, repoPath)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-
-	if err := cmd.Run(); err != nil {
-		return &CleanResult{
-			Success: false,
-			Message: fmt.Sprintf("BFG failed: %v", err),
-		}, nil
+	// BFG rewrites the refs, not the index nor the working tree: bring the
+	// tracked files to the rewritten HEAD. They have no uncommitted changes
+	// (Clean checked it, or set them aside).
+	if out, err := runTool(repoPath, nil, "git", "reset", "-q", "--hard"); err != nil {
+		return toolFailure("git reset --hard after BFG", err, out), nil
 	}
 
 	return &CleanResult{
@@ -412,25 +480,30 @@ func (c *Cleaner) cleanWithBFG(repoPath string, secrets []string, opts CleanOpti
 }
 
 func (c *Cleaner) cleanWithFilterBranch(repoPath string, patterns []string, opts CleanOptions) (*CleanResult, error) {
-	// Build sed command
-	sedParts := make([]string, len(patterns))
+	// The patterns reach perl through the environment, so no quote, slash or
+	// $ of a secret goes through the shell or the s/// delimiter. perl -pi
+	// behaves the same with GNU and BSD tools (sed -i does not, and sed's
+	// basic regexps have no "|"), and regexp.QuoteMeta's escapes are valid
+	// in perl. Symlinks are skipped: perl -pi would turn them into files.
+	env := []string{"FILTER_BRANCH_SQUELCH_WARNING=1"}
+	var subst strings.Builder
 	for i, pattern := range patterns {
-		sedParts[i] = fmt.Sprintf("s/%s/***REMOVED***/g", pattern)
+		name := fmt.Sprintf("GITSECRET_PATTERN_%d", i)
+		env = append(env, name+"="+pattern)
+		fmt.Fprintf(&subst, " s/$ENV{%s}/***REMOVED***/g;", name)
 	}
-	sedCommand := strings.Join(sedParts, "; ")
+	filter := `git ls-files -z | xargs -0 -r perl -pi -e 'BEGIN { @ARGV = grep { -f && !-l } @ARGV }` + subst.String() + `' --`
 
-	filterCommand := fmt.Sprintf(`git ls-files -z | xargs -0 sed -i '' '%s' 2>/dev/null || true`, sedCommand)
+	out, err := runTool(repoPath, env, "git", "filter-branch", "-f",
+		"--tree-filter", filter, "--tag-name-filter", "cat", "--", "--all")
+	if err != nil {
+		return toolFailure("git-filter-branch", err, out), nil
+	}
 
-	cmd := exec.Command("git", "filter-branch", "-f", "--tree-filter", filterCommand, "--", "--all")
-	cmd.Dir = repoPath
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-
-	if err := cmd.Run(); err != nil {
-		return &CleanResult{
-			Success: false,
-			Message: fmt.Sprintf("git-filter-branch failed: %v", err),
-		}, nil
+	// filter-branch keeps the old history under refs/original/: delete it,
+	// or the secrets stay reachable.
+	if out, err := deleteOriginalRefs(repoPath); err != nil {
+		return toolFailure("Deleting refs/original after git-filter-branch", err, out), nil
 	}
 
 	return &CleanResult{
@@ -439,12 +512,294 @@ func (c *Cleaner) cleanWithFilterBranch(repoPath string, patterns []string, opts
 	}, nil
 }
 
+// deleteOriginalRefs deletes the refs/original/ backup refs that git
+// filter-branch leaves.
+func deleteOriginalRefs(repoPath string) (string, error) {
+	out, err := runTool(repoPath, nil, "git", "for-each-ref", "--format=%(refname)", "refs/original/")
+	if err != nil {
+		return out, err
+	}
+	for _, ref := range strings.Fields(out) {
+		if out, err := runTool(repoPath, nil, "git", "update-ref", "-d", ref); err != nil {
+			return out, err
+		}
+	}
+	return "", nil
+}
+
+// runTool runs name with args in dir, with env added to the environment,
+// and returns its combined output. The history tools must not write to the
+// terminal, where the TUI is drawing.
+func runTool(dir string, env []string, name string, args ...string) (string, error) {
+	cmd := exec.Command(name, args...)
+	cmd.Dir = dir
+	if len(env) > 0 {
+		cmd.Env = append(os.Environ(), env...)
+	}
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+// toolFailure is the result of a failed tool run, with the end of its output.
+func toolFailure(tool string, err error, out string) *CleanResult {
+	msg := fmt.Sprintf("%s failed: %v", tool, err)
+	if tail := outputTail(out, 12); tail != "" {
+		msg += "\n" + tail
+	}
+	return &CleanResult{Success: false, Message: msg}
+}
+
+// outputTail returns the last n non-blank lines of a tool's output.
+// Progress lines end with a carriage return: they count as lines.
+func outputTail(out string, n int) string {
+	var lines []string
+	for _, line := range strings.FieldsFunc(out, func(r rune) bool { return r == '\n' || r == '\r' }) {
+		if line = strings.TrimRight(line, " \t"); line != "" {
+			lines = append(lines, line)
+		}
+	}
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return strings.Join(lines, "\n")
+}
+
+// writeTempFile writes lines to a new temp file that only the user can read
+// (it holds the secrets) and returns its path.
+func writeTempFile(pattern string, lines []string) (string, error) {
+	f, err := os.CreateTemp("", pattern)
+	if err != nil {
+		return "", err
+	}
+	_, err = f.WriteString(strings.Join(lines, "\n") + "\n")
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(f.Name())
+		return "", err
+	}
+	return f.Name(), nil
+}
+
+// gitPath returns the path of name in the repository's git directory.
+func gitPath(repoPath, name string) (string, error) {
+	cmd := exec.Command("git", "rev-parse", "--git-path", name)
+	cmd.Dir = repoPath
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("git rev-parse --git-path %s: %w", name, err)
+	}
+	p := strings.TrimRight(string(out), "\r\n")
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(repoPath, p)
+	}
+	return p, nil
+}
+
+// trackedChanges returns the tracked paths with uncommitted changes, staged
+// or not, relative to the repository root; a rename gives both paths.
+// Untracked and ignored files are left out: a history rewrite does not
+// touch them.
+func trackedChanges(repoPath string) ([]string, error) {
+	cmd := exec.Command("git", "status", "--porcelain=v1", "-z", "--untracked-files=no")
+	cmd.Dir = repoPath
+	out, err := cmd.Output()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return nil, fmt.Errorf("git status: %v: %s", err, strings.TrimSpace(string(exitErr.Stderr)))
+		}
+		return nil, fmt.Errorf("git status: %v", err)
+	}
+
+	var paths []string
+	entries := strings.Split(string(out), "\x00")
+	for i := 0; i < len(entries); i++ {
+		entry := entries[i]
+		if len(entry) < 4 {
+			continue
+		}
+		paths = append(paths, entry[3:])
+		// "XY to\0from\0": the source of a rename is changed too (it is
+		// gone); the source of a copy is not.
+		status := entry[:2]
+		if strings.ContainsAny(status, "RC") && i+1 < len(entries) {
+			i++
+			if strings.Contains(status, "R") {
+				paths = append(paths, entries[i])
+			}
+		}
+	}
+	return paths, nil
+}
+
+// notInList returns the paths that are not in files, sorted, without
+// duplicates.
+func notInList(paths []string, files map[string]bool) []string {
+	listed := make(map[string]bool, len(files))
+	for f := range files {
+		listed[filepath.ToSlash(filepath.Clean(f))] = true
+	}
+	seen := make(map[string]bool)
+	var out []string
+	for _, p := range paths {
+		if !listed[p] && !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// uncommittedMessage explains why Clean refuses to rewrite history.
+func uncommittedMessage(paths []string) string {
+	const limit = 10
+	shown, more := paths, ""
+	if len(paths) > limit {
+		shown = paths[:limit]
+		more = fmt.Sprintf("\n  ... and %d more", len(paths)-limit)
+	}
+	return fmt.Sprintf("Nothing was changed. These files have uncommitted changes, which rewriting history would discard:\n  %s%s\nCommit or undo these changes (see git status), then run Clean again. Untracked files do not matter.",
+		strings.Join(shown, "\n  "), more)
+}
+
+// originRemoteURL returns the URL of the "origin" remote, or "" if there is
+// none.
+func originRemoteURL(repoPath string) string {
+	cmd := exec.Command("git", "config", "--get", "remote.origin.url")
+	cmd.Dir = repoPath
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// filesWithSecrets returns the regular files of the list that still contain
+// one of the secrets, sorted.
+func filesWithSecrets(repoPath string, secrets []string, files map[string]bool) []string {
+	var left []string
+	for p := range files {
+		full := filepath.Join(repoPath, p)
+		if info, err := os.Stat(full); err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		content, err := os.ReadFile(full)
+		if err != nil {
+			continue
+		}
+		for _, s := range secrets {
+			if s != "" && bytes.Contains(content, []byte(s)) {
+				left = append(left, p)
+				break
+			}
+		}
+	}
+	sort.Strings(left)
+	return left
+}
+
+// keptFile is a file set aside by setAside.
+type keptFile struct {
+	path    string // relative to the repository root
+	exists  bool
+	content []byte
+	mode    os.FileMode
+}
+
+// setAsideState is what setAside saved, for restore.
+type setAsideState struct {
+	repoPath  string
+	files     []keptFile
+	indexPath string
+	index     []byte
+}
+
+// setAside saves the working-tree content of paths, and the index, then
+// resets the tracked files to HEAD. With no paths it changes nothing.
+func setAside(repoPath string, paths []string) (*setAsideState, error) {
+	s := &setAsideState{repoPath: repoPath}
+	if len(paths) == 0 {
+		return s, nil
+	}
+	for _, p := range paths {
+		full := filepath.Join(repoPath, filepath.FromSlash(p))
+		info, err := os.Lstat(full)
+		if os.IsNotExist(err) {
+			s.files = append(s.files, keptFile{path: p})
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("%s is not a regular file", p)
+		}
+		content, err := os.ReadFile(full)
+		if err != nil {
+			return nil, err
+		}
+		s.files = append(s.files, keptFile{path: p, exists: true, content: content, mode: info.Mode().Perm()})
+	}
+
+	indexPath, err := gitPath(repoPath, "index")
+	if err != nil {
+		return nil, err
+	}
+	index, err := os.ReadFile(indexPath)
+	if err != nil {
+		return nil, err
+	}
+	s.indexPath, s.index = indexPath, index
+
+	// Every tracked file with uncommitted changes is in s.files, so this
+	// loses nothing. It leaves untracked files alone.
+	if out, err := runTool(repoPath, nil, "git", "reset", "-q", "--hard"); err != nil {
+		s.restore(true)
+		return nil, fmt.Errorf("git reset --hard: %v: %s", err, outputTail(out, 5))
+	}
+	return s, nil
+}
+
+// restore writes back the files set aside and, with index, the index.
+func (s *setAsideState) restore(index bool) error {
+	var errs []error
+	for _, f := range s.files {
+		full := filepath.Join(s.repoPath, filepath.FromSlash(f.path))
+		if !f.exists {
+			if err := os.Remove(full); err != nil && !os.IsNotExist(err) {
+				errs = append(errs, err)
+			}
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if err := os.WriteFile(full, f.content, f.mode); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if err := os.Chmod(full, f.mode); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if index && s.indexPath != "" {
+		if err := os.WriteFile(s.indexPath, s.index, 0o644); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // LoadSecretsResult holds secrets and detected source
 type LoadSecretsResult struct {
 	Secrets   []string
-	FilePaths []string          // List of file paths containing secrets
-	FileMap   map[string]bool   // Map of file paths for quick lookup
-	Source    string            // "current", "history", or "both"
+	FilePaths []string        // List of file paths containing secrets
+	FileMap   map[string]bool // Map of file paths for quick lookup
+	Source    string          // "current", "history", or "both"
 }
 
 // LoadSecretsFromJSONL loads secrets from a JSONL file and detects source
