@@ -12,6 +12,10 @@ secrets.jsonl
 *.jsonl
 output/
 
+# Python
+__pycache__/
+*.pyc
+
 # OS
 .DS_Store
 patterns.json
