@@ -97,6 +97,57 @@ def mask_secret(value: str) -> str:
     return value[:2] + ("*" * mask_len) + value[-2:]
 
 
+# Commit of a value found in the working tree: "current" in the Go output
+# (in the commits of a full scan and the commit of a stream line), "HEAD" in
+# a Python scan_current_stream line. History commits are hashes.
+_WORKING_TREE_COMMITS = frozenset({"current", "HEAD"})
+
+# End of the branch of a scan that read history and the working tree: the Go
+# ScanBoth and the Python scan_both both write "<branch> + current files".
+_BOTH_SOURCES_BRANCH_SUFFIX = " + current files"
+
+
+def _is_cleanable(value) -> bool:
+    """Like the Go loaders: an empty value, or one that already holds
+    REMOVED (***REMOVED***), is not a secret to clean."""
+    return isinstance(value, str) and value != "" and "REMOVED" not in value
+
+
+def _commit_source(commit) -> str:
+    """Source of one commit: "current" for a working-tree marker, "history"
+    for any other non-empty commit, "" when there is no commit."""
+    if not isinstance(commit, str) or not commit:
+        return ""
+    return "current" if commit in _WORKING_TREE_COMMITS else "history"
+
+
+def _source_of(sources) -> str:
+    """The Go rule, over the set of sources seen: "current" when only
+    working-tree values were seen, "history" when only history values were,
+    otherwise "both" (also when none was: the clean then covers both)."""
+    if sources == {"current"}:
+        return "current"
+    if sources == {"history"}:
+        return "history"
+    return "both"
+
+
+def _longest_first(values) -> List[str]:
+    """The distinct values, longest first, then in alphabetical order: a
+    secret that contains a shorter one is replaced before it, in the regex
+    alternation given to filter-repo and in _clean_current_files."""
+    return sorted(set(values), key=lambda v: (-len(v), v))
+
+
+def _add_file(file_paths: List[str], file_map: Dict[str, int], fp) -> None:
+    """Record fp, a non-empty string, once in file_paths and count it."""
+    if not isinstance(fp, str) or not fp:
+        return
+    if fp not in file_map:
+        file_paths.append(fp)
+    file_map[fp] = file_map.get(fp, 0) + 1
+
+
 class Cleaner:
     """Cleans secrets from git repositories."""
 
@@ -367,91 +418,161 @@ class Cleaner:
 
     @staticmethod
     def load_secrets_from_jsonl(path: str) -> LoadSecretsResult:
-        """Load secrets from JSONL file."""
-        secrets = []
-        file_paths = []
-        file_map: Dict[str, int] = {}
-        source_set = set()
+        """Load secrets from a stream scan (JSONL) file and detect the source.
 
-        with open(path, "r") as f:
-            for line in f:
+        Like the Go LoadSecretsFromJSONL, only the lines whose value is
+        cleanable (_is_cleanable) give a secret, a file and a source; the
+        commit of a line gives its source (_commit_source): "current" (Go)
+        or "HEAD" (Python scan_current_stream) for the working tree, a hash
+        for history. Unlike Go, a line that is not JSON raises instead of
+        being skipped: the clean must not run on part of a damaged file.
+
+        Raises ValueError when a line is not JSON, or when the file has
+        lines but none is a scan entry (a JSON object with a "value"): the
+        file was not understood. An empty file is a scan that found nothing.
+        """
+        values: List[str] = []
+        file_paths: List[str] = []
+        file_map: Dict[str, int] = {}
+        sources = set()
+        lines = 0
+        entries = 0
+
+        with open(path, "r", encoding="utf-8") as f:
+            for number, line in enumerate(f, 1):
                 if not line.strip():
                     continue
+                lines += 1
+                try:
+                    item = json.loads(line)
+                except json.JSONDecodeError as e:
+                    raise ValueError(
+                        f"{path} was not understood: line {number} is not JSON ({e})"
+                    ) from e
+                if not isinstance(item, dict) or "value" not in item:
+                    continue
+                entries += 1
+                if not _is_cleanable(item["value"]):
+                    continue
+                values.append(item["value"])
+                _add_file(file_paths, file_map, item.get("file"))
+                source = _commit_source(item.get("commit"))
+                if source:
+                    sources.add(source)
 
-                item = json.loads(line)
-
-                if "value" in item:
-                    secrets.append(item["value"])
-
-                if "file" in item:
-                    fp = item["file"]
-                    if fp not in file_paths:
-                        file_paths.append(fp)
-                    file_map[fp] = file_map.get(fp, 0) + 1
-
-                if "commit" in item and item["commit"]:
-                    source_set.add("history")
-                else:
-                    source_set.add("current")
-
-        if "history" in source_set and "current" in source_set:
-            source_str = "both"
-        elif "history" in source_set:
-            source_str = "history"
-        else:
-            source_str = "current"
-
-        secrets = list(set(secrets))
+        if lines and not entries:
+            raise ValueError(
+                f"{path} was not understood: none of its {lines} lines is a "
+                'scan entry (a JSON object with a "value")'
+            )
 
         return LoadSecretsResult(
-            secrets=secrets,
+            secrets=_longest_first(values),
             file_paths=file_paths,
             file_map=file_map,
-            source=source_str,
+            source=_source_of(sources),
         )
 
     @staticmethod
     def load_secrets_from_json(path: str) -> LoadSecretsResult:
-        """Load secrets from JSON file."""
-        with open(path, "r") as f:
-            data = json.load(f)
+        """Load secrets from a full scan (JSON) file and detect the source.
 
-        secrets = []
-        file_paths = []
+        The scan writes ScanResult.to_dict(), the format of the Go
+        saveResultToFile: {"branch": ..., "secrets": [{"file", "key",
+        "history": [{"value", "commits", ...}]}]}. It is read like the Go
+        LoadSecretsFromJSON: the secrets are the cleanable values
+        (_is_cleanable) of every history entry, the files those of every
+        secret, and each commit gives a source (_commit_source). Two more
+        signs of the working tree, for the Python output: a value with no
+        commit (Python scan_current records none), and a branch ending with
+        " + current files" (Python scan_both keeps only the history commits
+        of a value that is also in the working tree).
+
+        The flat format {"results": [{"file", "value", "commit"}]}, or a
+        bare list of such entries, is still read, each entry like a JSONL
+        line; no writer of this project produced it.
+
+        Raises ValueError when the file is empty, is not JSON, is in neither
+        format, or lists entries none of which holds a "value": the file was
+        not understood, and the clean must say so instead of reporting that
+        there is nothing to clean.
+        """
+        with open(path, "r", encoding="utf-8") as f:
+            text = f.read()
+        if not text.strip():
+            raise ValueError(f"{path} was not understood: it is empty")
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"{path} was not understood: it is not JSON ({e})") from e
+
+        values: List[str] = []
+        file_paths: List[str] = []
         file_map: Dict[str, int] = {}
-        source_set = set()
+        sources = set()
+        listed = 0  # secrets (scan format) or entries (flat format)
+        entries = 0  # value entries among them
+        kind = "entries"
 
-        if "results" in data:
-            for result in data["results"]:
-                if "value" in result:
-                    secrets.append(result["value"])
-
-                if "file" in result:
-                    fp = result["file"]
-                    if fp not in file_paths:
-                        file_paths.append(fp)
-                    file_map[fp] = file_map.get(fp, 0) + 1
-
-                if "commit" in result and result["commit"]:
-                    source_set.add("history")
-                else:
-                    source_set.add("current")
-
-        if "history" in source_set and "current" in source_set:
-            source_str = "both"
-        elif "history" in source_set:
-            source_str = "history"
+        if isinstance(data, dict) and isinstance(data.get("secrets"), list):
+            kind = "secrets"
+            branch = data.get("branch")
+            if isinstance(branch, str) and branch.endswith(_BOTH_SOURCES_BRANCH_SUFFIX):
+                sources.add("current")
+            for secret in data["secrets"]:
+                listed += 1
+                if not isinstance(secret, dict):
+                    continue
+                _add_file(file_paths, file_map, secret.get("file"))
+                history = secret.get("history")
+                for value_entry in history if isinstance(history, list) else []:
+                    if not isinstance(value_entry, dict) or "value" not in value_entry:
+                        continue
+                    entries += 1
+                    if _is_cleanable(value_entry["value"]):
+                        values.append(value_entry["value"])
+                    commits = value_entry.get("commits")
+                    if not isinstance(commits, list) or not commits:
+                        sources.add("current")
+                        continue
+                    for commit in commits:
+                        source = _commit_source(commit)
+                        if source:
+                            sources.add(source)
         else:
-            source_str = "current"
+            if isinstance(data, dict) and isinstance(data.get("results"), list):
+                results = data["results"]
+            elif isinstance(data, list):
+                results = data
+            else:
+                raise ValueError(
+                    f"{path} was not understood: it is not a scan result "
+                    '(no "secrets" list, nor the older "results" list)'
+                )
+            for item in results:
+                listed += 1
+                if not isinstance(item, dict) or "value" not in item:
+                    continue
+                entries += 1
+                if not _is_cleanable(item["value"]):
+                    continue
+                values.append(item["value"])
+                _add_file(file_paths, file_map, item.get("file"))
+                source = _commit_source(item.get("commit"))
+                if source:
+                    sources.add(source)
 
-        secrets = list(set(secrets))
-        secrets.sort(key=len, reverse=True)
+        if listed and not entries:
+            raise ValueError(
+                f"{path} was not understood: it lists {listed} {kind} but "
+                'none holds a "value"'
+            )
 
         return LoadSecretsResult(
-            secrets=secrets,
+            secrets=_longest_first(values),
             file_paths=file_paths,
             file_map=file_map,
-            source=source_str,
+            source=_source_of(sources),
         )
 
     def _group_secrets_into_patterns(self, secrets: List[str]) -> List[str]:
