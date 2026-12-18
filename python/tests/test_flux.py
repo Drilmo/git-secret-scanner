@@ -6,30 +6,42 @@ Before this fix the Full scan wrote no file, analyze_json and
 load_secrets_from_json expected {"results": [...]} and read nothing from a
 real scan, and the clean then reported "No secrets to clean" as a success.
 git runs with GIT_CONFIG_GLOBAL=/dev/null (_isolate_git_env, via
-init_repo): git-filter-repo crashes on some global configurations, and it
-inherits os.environ from the cleaner.
+init_repo, a mock.patch.dict(os.environ) undone by addCleanup):
+git-filter-repo crashes on some global configurations, and it and the other
+tools inherit os.environ from the cleaner.
+
+The clean tests use tui.clean_options, the exact options the Clean menu
+passes after its "yes" (no force=True of their own), on a repository that is
+not a fresh clone: several commits, an annotated tag, work-tree changes.
 """
 
 import contextlib
 import io
 import json
 import os
+import re
+import shlex
 import shutil
+import stat
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
 
-from gitsecret import tui
+from gitsecret import scanner, tui
 from gitsecret.analyzer import Analyzer, AnalyzeOptions
 from gitsecret.cleaner import (
     Cleaner,
-    CleanOptions,
+    LoadSecretsResult,
     load_secrets_from_json,
     load_secrets_from_jsonl,
 )
 from gitsecret.config import default_config
 from gitsecret.scanner import ScanOptions, ScanResult, Scanner, Secret, SecretValue
-from tests.test_scanner import _TempRepoMixin, _git, _read_jsonl
+from tests.test_scanner import _TempRepoMixin, _backup_bundles, _git, _read_jsonl
+
+# POSIX permission bits: Windows has none to test.
+POSIX_MODES = os.name == "posix"
 
 ENV_V1 = "DB_PASSWORD=OldPass2023!\nAPI_KEY=abcd1234efgh\nSECRET_TOKEN=tok_9f8e7d6c\n"
 ENV_V2 = "DB_PASSWORD=NewPass2024!\nAPI_KEY=abcd1234efgh\nSECRET_TOKEN=tok_9f8e7d6c\n"
@@ -45,9 +57,17 @@ FOUND = {
 }
 VALUES = sorted(value for _, _, value in FOUND)
 
+# The ENV_V2 .env with a password that is only in the work tree (a local
+# edit, not committed), and a line no keyword matches: it must survive.
+LOCAL_ENV = ENV_V2.replace("NewPass2024!", "WorkTree99!") + "LOG_LEVEL=debug\n"
+CLEANED_LOCAL_ENV = (
+    "DB_PASSWORD=***REMOVED***\nAPI_KEY=***REMOVED***\n"
+    "SECRET_TOKEN=***REMOVED***\nLOG_LEVEL=debug\n"
+)
+
 HAS_GIT = shutil.which("git") is not None
-# Not has_filter_repo(): it ignores the exit code of "git filter-repo
-# --version" and answers True wherever git is installed.
+# shutil.which: no subprocess at import. "git filter-repo" finds the same
+# git-filter-repo on PATH.
 HAS_FILTER_REPO = shutil.which("git-filter-repo") is not None
 
 # A full scan result as the Go TUI writes it: a value of the working tree
@@ -173,53 +193,160 @@ class _TempFileMixin:
 
 class _FlowRepoMixin(_TempRepoMixin):
     """The repository of the task, in the order of the task: an upper-case
-    .env committed, then its password rotated, then a web/.env."""
+    .env committed, then its password rotated, then a web/.env. An annotated
+    tag v1 is on the second commit: the history tools must rewrite it too."""
 
     def make_flow_repo(self):
         self.init_repo()
         self.commit_text(".env", ENV_V1, "add env")
         self.commit_text(".env", ENV_V2, "rotate the database password")
         self.commit_text("web/.env", WEB_ENV, "add web env")
+        # An annotated tag keeps pointing at the old commits unless the tool
+        # rewrites tags (git filter-branch needs --tag-name-filter cat).
+        _git(self.repo, "tag", "-a", "v1", "-m", "v1", "HEAD~1")
         self.scanner = Scanner(default_config())
 
     def commit_text(self, name, text, message):
-        path = os.path.join(self.repo, name)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(text)
+        self.write_text(name, text)
         _git(self.repo, "add", "-f", name)
         _git(self.repo, "commit", "-q", "-m", message)
 
-    def clean_with_filter_repo(self, loaded):
-        """Clean with Cleaner.clean and git-filter-repo, like the Clean menu
-        but with force=True (see below), then check that no value is left in
-        history, in the files, or for a new scan."""
-        # force: filter-repo refuses to rewrite a repository that is not a
-        # fresh clone, and the test repository is not one.
-        result = Cleaner().clean(
-            self.repo,
-            loaded.secrets,
-            CleanOptions(
-                tool="filter-repo",
-                source=loaded.source,
-                file_paths={fp: True for fp in loaded.file_paths},
-                force=True,
-            ),
+    def read_text(self, name):
+        with open(os.path.join(self.repo, name), encoding="utf-8") as f:
+            return f.read()
+
+    def read_bytes(self, name):
+        """Bytes of a file of the repository, None when it does not exist."""
+        path = os.path.join(self.repo, name)
+        if not os.path.lexists(path):
+            return None
+        with open(path, "rb") as f:
+            return f.read()
+
+    def write_text(self, name, text):
+        path = os.path.join(self.repo, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+
+    def status(self):
+        """Every file of the work tree that is not committed as it is, the
+        untracked and the ignored ones included."""
+        return _git(
+            self.repo, "status", "--porcelain=v1", "-z", "--ignored",
+            "--untracked-files=all",
+        ).stdout
+
+    def scan_and_load(self, mode="full"):
+        """Scan (both sources) like the Scan menu, then load the file like
+        the Clean menu."""
+        out = self.out_path(tui.output_path_for_mode("secrets", mode))
+        tui.run_scan(self.scanner, self.repo, mode, "both", out, ScanOptions())
+        return tui.load_scan_file(out)
+
+    def assert_real_backup(self, result, old_log, values=VALUES):
+        """The backup a real clean wrote is a real one: result.backup_bundle
+        is a file outside the repository (next to it, named
+        "<directory>-before-clean-<date>-<time>.bundle", no lock file left
+        beside it), private (0600), that "git bundle verify" accepts, and
+        that "git clone" restores with the old secrets still in
+        git log --all -p: old_log is the history before the clean, and the
+        values it held are the ones looked for. No backup branch exists (the
+        tools rewrite it too: it would save nothing)."""
+        bundle = result.backup_bundle
+        self.assertTrue(bundle, "no backup bundle; message: " + result.message)
+        self.assertTrue(os.path.isfile(bundle), bundle)
+        repo = os.path.realpath(self.repo)
+        real = os.path.realpath(bundle)
+        self.assertNotEqual(repo, os.path.commonpath([repo, real]), "the bundle is in the repository")
+        self.assertEqual(os.path.dirname(repo), os.path.dirname(real))
+        directory_name = os.path.basename(repo)
+        self.assertRegex(
+            os.path.basename(real),
+            r"^%s-before-clean-[0-9]{8}-[0-9]{6}(-[0-9]+)?\.bundle$" % re.escape(directory_name),
         )
+        beside = [
+            name for name in os.listdir(os.path.dirname(real))
+            if name.startswith(directory_name + "-before-clean-")
+        ]
+        self.assertIn(os.path.basename(real), beside)
+        self.assertEqual([], [name for name in beside if not name.endswith(".bundle")], beside)
+        if POSIX_MODES:
+            self.assertEqual(0o600, stat.S_IMODE(os.stat(bundle).st_mode))
+        _git(self.repo, "bundle", "verify", bundle)
+
+        restored_parent = tempfile.TemporaryDirectory()
+        self.addCleanup(restored_parent.cleanup)
+        restored = os.path.join(restored_parent.name, "restored")
+        _git(restored_parent.name, "clone", "-q", bundle, restored)
+        restored_log = _git(restored, "log", "--all", "-p").stdout
+        held = [v for v in values if v in old_log]
+        self.assertTrue(held, "the history held none of the values before the clean")
+        self.assertEqual([], [v for v in held if v not in restored_log], "lost from the backup")
+
+        self.assertEqual("", _git(self.repo, "branch", "--list", "backup-before-clean-*").stdout)
+        refs = _git(self.repo, "for-each-ref", "--format=%(refname)").stdout
+        self.assertNotIn("backup-before-clean", refs)
+
+    def clean_like_the_menu(self, loaded, tool, values=VALUES, files=(".env", "web/.env")):
+        """Clean with the options the Clean menu passes once the user typed
+        "yes" (tui.clean_options), then check: success; no value left in
+        git log --all -p, in the history of the annotated tag v1 (still
+        annotated), in the files, or for a new scan; no refs/original; the
+        work tree lists the same files as before (no temp file left in the
+        repository); the clean's temp directories were outside the
+        repository and are gone; the backup bundle is a real backup
+        (assert_real_backup)."""
+        before = self.status()
+        old_log = _git(self.repo, "log", "--all", "-p").stdout
+        made = []
+        real_mkdtemp = tempfile.mkdtemp
+
+        def recording_mkdtemp(*args, **kwargs):
+            path = real_mkdtemp(*args, **kwargs)
+            made.append(path)
+            return path
+
+        with mock.patch.object(tempfile, "mkdtemp", side_effect=recording_mkdtemp):
+            result = Cleaner().clean(
+                self.repo, loaded.secrets, tui.clean_options(loaded, tool, dry_run=False)
+            )
         self.assertTrue(result.success, result.message)
-        self.assertEqual(5, result.secrets_removed)
+        self.assertEqual(len(loaded.secrets), result.secrets_removed)
+        self.assert_real_backup(result, old_log, values)
 
         log = _git(self.repo, "log", "--all", "-p").stdout
         self.assertEqual(
-            [], [v for v in VALUES if v in log], "left in git log --all -p"
+            [], [v for v in values if v in log], "left in git log --all -p"
         )
         self.assertIn("***REMOVED***", log)
-        for name in (".env", "web/.env"):
-            with open(os.path.join(self.repo, name), encoding="utf-8") as f:
-                text = f.read()
-            self.assertEqual([], [v for v in VALUES if v in text], "left in " + name)
+        self.assertEqual(
+            "tag",
+            _git(self.repo, "cat-file", "-t", "v1").stdout.strip(),
+            "v1 is no longer an annotated tag",
+        )
+        tag_log = _git(self.repo, "log", "-p", "v1").stdout
+        self.assertEqual(
+            [], [v for v in values if v in tag_log], "left in the history of tag v1"
+        )
+        self.assertIn("***REMOVED***", tag_log)
+        refs = _git(self.repo, "for-each-ref", "--format=%(refname)").stdout
+        self.assertNotIn("refs/original/", refs)
+        for name in files:
+            text = self.read_text(name)
+            self.assertEqual([], [v for v in values if v in text], "left in " + name)
         rescan = self.scanner.scan_both(self.repo, ScanOptions())
         self.assertEqual(0, rescan.secrets_found, "rescan: %r" % (rescan.secrets,))
+        self.assertEqual(before, self.status(), "files left or changed in the work tree")
+
+        repo = os.path.realpath(self.repo)
+        self.assertTrue(
+            made, "no temp directory: was the replacement file written in the repository?"
+        )
+        for path in made:
+            self.assertNotEqual(repo, os.path.commonpath([repo, os.path.realpath(path)]), path)
+            self.assertFalse(os.path.exists(path), path + " left behind")
+        return result
 
 
 @unittest.skipIf(not HAS_GIT, "git not available")
@@ -273,7 +400,11 @@ class FullFlowTest(_FlowRepoMixin, unittest.TestCase):
 
     @unittest.skipIf(not HAS_FILTER_REPO, "git-filter-repo not installed")
     def test_full_scan_cleans_history(self):
-        self.clean_with_filter_repo(tui.load_scan_file(self.scan()))
+        self.clean_like_the_menu(tui.load_scan_file(self.scan()), "filter-repo")
+
+    def test_full_scan_cleans_history_with_filter_branch(self):
+        # Needs only git: it runs in CI even without git-filter-repo.
+        self.clean_like_the_menu(tui.load_scan_file(self.scan()), "filter-branch")
 
 
 @unittest.skipIf(not HAS_GIT, "git not available")
@@ -291,14 +422,15 @@ class StreamFlowTest(_FlowRepoMixin, unittest.TestCase):
         )
         entries = _read_jsonl(out)
         self.assertEqual(FOUND, {(e["file"], e["key"], e["value"]) for e in entries})
-        self.assertEqual(5, len(entries), "entries: %r" % (entries,))
+        # 4 working-tree lines ("HEAD"), then the 5 history lines.
+        self.assertEqual(9, len(entries), "entries: %r" % (entries,))
         return out
 
     def test_stream_scan_is_analyzed_and_loaded(self):
         out = self.scan()
         stats = Analyzer().analyze_jsonl(out, AnalyzeOptions()).stats
         self.assertEqual(
-            (5, 4, 5),
+            (9, 4, 5),
             (stats.total_entries, stats.unique_secrets, stats.unique_values),
         )
         loaded = tui.load_scan_file(out)
@@ -308,7 +440,10 @@ class StreamFlowTest(_FlowRepoMixin, unittest.TestCase):
 
     @unittest.skipIf(not HAS_FILTER_REPO, "git-filter-repo not installed")
     def test_stream_scan_cleans_history(self):
-        self.clean_with_filter_repo(tui.load_scan_file(self.scan()))
+        loaded = tui.load_scan_file(self.scan())
+        # Before: "history", the working-tree lines were lost.
+        self.assertEqual("both", loaded.source)
+        self.clean_like_the_menu(loaded, "filter-repo")
 
 
 @unittest.skipIf(not HAS_GIT, "git not available")
@@ -322,6 +457,7 @@ class ScanSourceTest(_FlowRepoMixin, unittest.TestCase):
         ("full", "both", "both"),
         ("stream", "history", "history"),
         ("stream", "current", "current"),
+        ("stream", "both", "both"),
     )
 
     def setUp(self):
@@ -335,16 +471,142 @@ class ScanSourceTest(_FlowRepoMixin, unittest.TestCase):
                 self.assertEqual(want, tui.load_scan_file(out).source)
 
     def test_stream_both_with_an_uncommitted_value(self):
-        # scan_both_stream writes the history lines first and skips a
-        # working-tree value already written: only a value that is not in
-        # history gets a working-tree ("HEAD") line.
-        with open(os.path.join(self.repo, ".env"), "w", encoding="utf-8") as f:
-            f.write(ENV_V2.replace("NewPass2024!", "WorkTree99!"))
+        # scan_both_stream writes the working-tree lines (commit "HEAD"),
+        # then the history lines, each pass deduplicated on its own:
+        # WorkTree99!, only in the working tree, has a HEAD line, and
+        # NewPass2024!, now only in history, a commit line.
+        self.write_text(".env", ENV_V2.replace("NewPass2024!", "WorkTree99!"))
         out = self.out_path("secrets.jsonl")
         tui.run_scan(self.scanner, self.repo, "stream", "both", out, ScanOptions())
         loaded = tui.load_scan_file(out)
         self.assertIn("WorkTree99!", loaded.secrets)
         self.assertEqual("both", loaded.source)
+
+    def test_stream_both_keeps_the_working_tree_lines(self):
+        out = self.out_path("secrets.jsonl")
+        tui.run_scan(self.scanner, self.repo, "stream", "both", out, ScanOptions())
+        entries = _read_jsonl(out)
+        self.assertEqual(9, len(entries), entries)
+        # The working tree first, like Go, then history.
+        self.assertEqual(["HEAD"] * 4, [e["commit"] for e in entries[:4]])
+        for e in entries[4:]:
+            self.assertRegex(e["commit"], r"^[0-9a-f]{40}$")
+        commits = {}
+        for e in entries:
+            commits.setdefault(e["value"], set()).add(e["commit"])
+        for value in ("NewPass2024!", "abcd1234efgh", "tok_9f8e7d6c", "MailP4ss!"):
+            with self.subTest(value=value):
+                self.assertIn("HEAD", commits[value])
+                hashes = commits[value] - {"HEAD"}
+                self.assertEqual(1, len(hashes), commits[value])
+                self.assertRegex(hashes.pop(), r"^[0-9a-f]{40}$")
+        self.assertEqual(1, len(commits["OldPass2023!"]), commits["OldPass2023!"])
+        self.assertRegex(next(iter(commits["OldPass2023!"])), r"^[0-9a-f]{40}$")
+        self.assertEqual("both", load_secrets_from_jsonl(out).source)
+        self.assertEqual(["secrets.jsonl"], os.listdir(os.path.dirname(out)))
+
+
+@unittest.skipIf(not HAS_GIT, "git not available")
+class StreamBothCurrentOnlyTest(_TempRepoMixin, unittest.TestCase):
+    """A stream scan (both sources) of a repository whose only secret is in
+    the working tree, never committed: its lines are all "HEAD" lines, and
+    the loaded source is "current". This holds with the old scan_both_stream
+    too (history had nothing to write); the case it broke, a value in both
+    sources, is in ScanSourceTest and CommittedOnceStreamTest."""
+
+    def setUp(self):
+        self.init_repo()
+        self.commit_readme()
+        self.write_env()
+
+    def test_the_source_is_current(self):
+        out = self.out_path("secrets.jsonl")
+        Scanner(default_config()).scan_both_stream(self.repo, out, ScanOptions())
+        loaded = load_secrets_from_jsonl(out)
+        self.assertEqual("current", loaded.source)
+        self.assertIn("Sup3rS3cret!", loaded.secrets)
+
+
+@unittest.skipIf(not HAS_GIT, "git not available")
+class CommittedOnceStreamTest(_FlowRepoMixin, unittest.TestCase):
+    """A stream scan (both sources) of a .env committed once and never
+    changed: its value is in the working tree and in history. Each pass of
+    scan_both_stream is deduplicated on its own, so the value has a "HEAD"
+    line and a line with its commit, the file loads as "both", and the
+    clean rewrites history. With one set over both passes only the HEAD
+    line was written, the file loaded as "current", and the clean left
+    every commit as it was."""
+
+    def setUp(self):
+        self.init_repo()
+        self.commit_env()  # DB_PASSWORD=Sup3rS3cret!, the only commit
+        _git(self.repo, "tag", "-a", "v1", "-m", "v1")
+        self.scanner = Scanner(default_config())
+
+    def scan_and_load_stream(self):
+        out = self.out_path("secrets.jsonl")
+        tui.run_scan(self.scanner, self.repo, "stream", "both", out, ScanOptions())
+        commits = [e["commit"] for e in _read_jsonl(out) if e["value"] == "Sup3rS3cret!"]
+        self.assertEqual(2, len(commits), commits)
+        self.assertEqual("HEAD", commits[0])
+        self.assertRegex(commits[1], r"^[0-9a-f]{40}$")
+        loaded = tui.load_scan_file(out)
+        self.assertEqual("both", loaded.source)
+        self.assertEqual(["Sup3rS3cret!"], loaded.secrets)
+        self.assertEqual([".env"], loaded.file_paths)
+        return loaded
+
+    def test_the_file_loads_as_both(self):
+        self.scan_and_load_stream()
+
+    def test_the_clean_rewrites_history_with_filter_branch(self):
+        self.clean_like_the_menu(
+            self.scan_and_load_stream(), "filter-branch",
+            values=["Sup3rS3cret!"], files=(".env",),
+        )
+
+    @unittest.skipIf(not HAS_FILTER_REPO, "git-filter-repo not installed")
+    def test_the_clean_rewrites_history_with_filter_repo(self):
+        self.clean_like_the_menu(
+            self.scan_and_load_stream(), "filter-repo",
+            values=["Sup3rS3cret!"], files=(".env",),
+        )
+
+
+@unittest.skipIf(not HAS_GIT, "git not available")
+class UncommittedCleanTest(_FlowRepoMixin, unittest.TestCase):
+    """A listed file with uncommitted changes is cleaned without losing them:
+    a new password and a LOG_LEVEL line were in the work tree, and the clean
+    must keep the second. An untracked file is left alone. The repository is
+    not a fresh clone."""
+
+    def setUp(self):
+        self.make_flow_repo()
+        self.write_text(".env", LOCAL_ENV)  # not committed
+        self.write_text("notes.txt", "hello\n")  # untracked
+        status = self.status()
+        # Not "??": a global ignore file (still read with GIT_CONFIG_GLOBAL
+        # set to /dev/null) could make it "!!". The before/after comparison
+        # of clean_like_the_menu holds either way.
+        self.assertIn(" M .env", status)
+        self.assertIn("notes.txt", status)
+
+    def check(self, tool):
+        loaded = self.scan_and_load("full")
+        self.assertEqual("both", loaded.source)
+        self.assertIn("WorkTree99!", loaded.secrets)
+        # Its before/after status check proves .env is still modified and
+        # notes.txt is still there.
+        self.clean_like_the_menu(loaded, tool, values=VALUES + ["WorkTree99!"])
+        self.assertEqual(CLEANED_LOCAL_ENV, self.read_text(".env"))
+        self.assertEqual("hello\n", self.read_text("notes.txt"))
+
+    @unittest.skipIf(not HAS_FILTER_REPO, "git-filter-repo not installed")
+    def test_with_filter_repo(self):
+        self.check("filter-repo")
+
+    def test_with_filter_branch(self):
+        self.check("filter-branch")
 
 
 @unittest.skipIf(not HAS_GIT, "git not available")
@@ -366,6 +628,350 @@ class ScanMenuTest(_FlowRepoMixin, unittest.TestCase):
         self.assertEqual(4, data["secretsFound"])
         self.assertEqual(5, data["totalValues"])
         self.assertIn(out, printed)
+        # Outside a repository, nothing to warn about.
+        self.assertNotIn("holds the secret values in clear", printed)
+
+    def scan_into_the_repository(self, mode_answer):
+        """The Scan menu, its output file in the repository: (what it
+        printed, the path of the file)."""
+        out = os.path.join(self.repo, "secrets.jsonl" if mode_answer == "2" else "secrets.json")
+        # repository, mode, source, branch, output file, config, Enter
+        printed = _run_menu(tui._scan_workflow, [self.repo, mode_answer, "", "", out, "", ""])
+        self.assertTrue(os.path.isfile(out), printed)
+        return printed, out
+
+    def test_the_menu_warns_about_a_scan_file_inside_the_repository(self):
+        for mode_answer, mode in (("1", "full"), ("2", "stream")):
+            with self.subTest(mode=mode):
+                printed, out = self.scan_into_the_repository(mode_answer)
+                self.assertIn(
+                    out + " holds the secret values in clear and is inside the git repository "
+                    + os.path.realpath(self.repo) + " without being ignored.",
+                    printed,
+                )
+                self.assertIn("Do not commit it: add it to .gitignore", printed)
+                self.assertIn("or save it outside the repository", printed)
+                self.assertIn("delete it when you are done", printed)
+                self.assertEqual([], [v for v in VALUES if v in printed])
+                if POSIX_MODES:
+                    self.assertEqual(0o600, stat.S_IMODE(os.stat(out).st_mode))
+                os.remove(out)
+
+    def test_the_menu_does_not_warn_about_an_ignored_scan_file(self):
+        self.write_text(".gitignore", "secrets.json\nsecrets.jsonl\n")
+        for mode_answer in ("1", "2"):
+            with self.subTest(mode=mode_answer):
+                printed, out = self.scan_into_the_repository(mode_answer)
+                self.assertNotIn("holds the secret values in clear", printed)
+                self.assertNotIn("without being ignored", printed)
+                os.remove(out)
+
+
+@unittest.skipIf(not HAS_GIT, "git not available")
+class ScanFileExposureWarningTest(_FlowRepoMixin, _TempFileMixin, unittest.TestCase):
+    """tui.scan_file_exposure_warning: the scan output file holds the secret
+    values in clear. A warning only when it is inside a git work tree and
+    git does not ignore it (git check-ignore exits with status 1)."""
+
+    def setUp(self):
+        self.make_flow_repo()
+
+    def test_a_path_in_a_repository_that_is_not_ignored_is_warned_about(self):
+        path = os.path.join(self.repo, "secrets.json")  # the file need not exist yet
+        text = tui.scan_file_exposure_warning(path)
+        self.assertEqual(
+            path + " holds the secret values in clear and is inside the git repository "
+            + os.path.realpath(self.repo) + " without being ignored. Do not commit it: "
+            "add it to .gitignore, or save it outside the repository, and delete it "
+            "when you are done.",
+            text,
+        )
+
+    def test_a_relative_path_is_warned_about_as_it_was_given(self):
+        os.makedirs(os.path.join(self.repo, "out"))
+        with mock.patch.object(os, "getcwd", return_value=self.repo):
+            # abspath of a relative path reads os.getcwd
+            text = tui.scan_file_exposure_warning(os.path.join("out", "secrets.jsonl"))
+        self.assertTrue(text and text.startswith(os.path.join("out", "secrets.jsonl") + " holds"), text)
+
+    def test_a_subdirectory_is_inside_the_repository_too(self):
+        os.makedirs(os.path.join(self.repo, "out"))
+        self.assertIsNotNone(tui.scan_file_exposure_warning(os.path.join(self.repo, "out", "s.jsonl")))
+
+    def test_an_ignored_path_is_not_warned_about(self):
+        path = os.path.join(self.repo, "secrets.json")
+        cases = (
+            (".gitignore", "secrets.json\n"),
+            (".gitignore", "*.json\n"),
+            (os.path.join(".git", "info", "exclude"), "secrets.json\n"),
+        )
+        for name, text in cases:
+            with self.subTest(file=name, text=text):
+                self.write_text(name, text)
+                try:
+                    self.assertIsNone(tui.scan_file_exposure_warning(path))
+                finally:
+                    os.remove(os.path.join(self.repo, name))
+                self.assertIsNotNone(tui.scan_file_exposure_warning(path))  # not ignored again
+
+    def test_a_directory_ignored_as_a_whole_is_not_warned_about(self):
+        self.write_text(".gitignore", "out/\n")
+        os.makedirs(os.path.join(self.repo, "out"))
+        self.assertIsNone(tui.scan_file_exposure_warning(os.path.join(self.repo, "out", "s.jsonl")))
+
+    def test_a_file_that_is_already_tracked_is_warned_about_even_if_listed_in_gitignore(self):
+        # git check-ignore does not report a tracked file: .gitignore does
+        # not keep it out of the next commit.
+        self.commit_text("secrets.json", "{}", "oops")
+        self.write_text(".gitignore", "secrets.json\n")
+        self.assertIsNotNone(tui.scan_file_exposure_warning(os.path.join(self.repo, "secrets.json")))
+
+    def test_a_path_outside_a_repository_is_not_warned_about(self):
+        path = self.temp_path("secrets.json")
+        # git must not find a repository above the temp directory.
+        patcher = mock.patch.dict(
+            os.environ,
+            {"GIT_CEILING_DIRECTORIES": os.path.dirname(os.path.dirname(os.path.realpath(path)))},
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.assertIsNone(tui.scan_file_exposure_warning(path))
+
+    def test_the_inside_of_a_bare_repository_is_not_warned_about(self):
+        bare = self.temp_path("bare.git")
+        _git(self.repo, "clone", "-q", "--bare", self.repo, bare)
+        self.assertIsNone(tui.scan_file_exposure_warning(os.path.join(bare, "secrets.json")))
+
+    def test_a_directory_that_does_not_exist_is_not_warned_about(self):
+        self.assertIsNone(tui.scan_file_exposure_warning(os.path.join(self.repo, "nope", "s.json")))
+
+    def test_git_that_is_missing_or_fails_gives_no_warning(self):
+        path = os.path.join(self.repo, "secrets.json")
+        cases = (
+            ("git not installed", FileNotFoundError("git")),
+            ("git cannot be run", PermissionError("git")),
+            ("timeout", subprocess.TimeoutExpired(["git"], 30)),
+        )
+        for name, effect in cases:
+            with self.subTest(name):
+                with mock.patch.object(tui.subprocess, "run", side_effect=effect):
+                    self.assertIsNone(tui.scan_file_exposure_warning(path))
+
+    def test_a_check_ignore_that_fails_gives_no_warning(self):
+        # Only exit status 1 means "not ignored": 128 is an error.
+        path = os.path.join(self.repo, "secrets.json")
+        top = subprocess.CompletedProcess([], 0, stdout=os.fsencode(self.repo) + b"\n")
+        for code in (0, 128, 2):
+            with self.subTest(exit_status=code):
+                answers = [top, subprocess.CompletedProcess([], code)]
+                with mock.patch.object(tui.subprocess, "run", side_effect=answers):
+                    self.assertIsNone(tui.scan_file_exposure_warning(path))
+
+    def test_the_commands_are_git_c_rev_parse_and_check_ignore(self):
+        path = os.path.join(self.repo, "secrets.json")
+        real_run = subprocess.run
+        seen = []
+
+        def spy(cmd, **kwargs):
+            seen.append(list(cmd))
+            return real_run(cmd, **kwargs)
+
+        with mock.patch.object(tui.subprocess, "run", side_effect=spy):
+            self.assertIsNotNone(tui.scan_file_exposure_warning(path))
+        directory = os.path.realpath(self.repo)
+        self.assertEqual(
+            [
+                ["git", "-C", directory, "rev-parse", "--show-toplevel"],
+                ["git", "-C", directory, "check-ignore", "-q", "--", os.path.join(directory, "secrets.json")],
+            ],
+            seen,
+        )
+
+
+class CleanOptionsTest(unittest.TestCase):
+    """tui.clean_options: the options the Clean menu passes, no git."""
+
+    def setUp(self):
+        self.loaded = LoadSecretsResult(
+            secrets=["Secret1Value"],
+            file_paths=[".env", "web/.env"],
+            file_map={".env": 1, "web/.env": 1},
+            source="both",
+        )
+
+    def test_a_confirmed_clean_is_forced(self):
+        o = tui.clean_options(self.loaded, "filter-repo", dry_run=False)
+        self.assertEqual(
+            ("filter-repo", "both", {".env": True, "web/.env": True}, False, True, False),
+            (o.tool, o.source, o.file_paths, o.dry_run, o.force, o.no_backup),
+        )
+
+    def test_a_dry_run_is_not_forced(self):
+        o = tui.clean_options(self.loaded, "filter-repo", dry_run=True)
+        self.assertTrue(o.dry_run)
+        self.assertFalse(o.force)
+
+
+@unittest.skipIf(not HAS_GIT, "git not available")
+class CleanMenuFlowTest(_FlowRepoMixin, unittest.TestCase):
+    """The real Clean menu on the flow repository, scan file written by the
+    Scan step: the answers are those of a user who confirms."""
+
+    def setUp(self):
+        self.make_flow_repo()
+        self.scan_file = self.out_path("secrets.json")
+        tui.run_scan(self.scanner, self.repo, "full", "both", self.scan_file, ScanOptions())
+
+    def history_values_left(self):
+        log = _git(self.repo, "log", "--all", "-p").stdout
+        return [v for v in VALUES if v in log]
+
+    def test_a_confirmed_clean_with_filter_branch_rewrites_history(self):
+        # The last entry of the tool menu is git-filter-branch: after "Auto",
+        # and the tools that are installed.
+        tools = tui.get_available_tools()
+        choice = str(2 + bool(tools["filter-repo"]) + bool(tools["bfg"]))
+        # scan file, repository, tool, dry run, confirmation, Enter
+        printed = _run_menu(
+            tui._clean_workflow, [self.scan_file, self.repo, choice, "n", "yes", ""]
+        )
+        self.assertIn("Clean Complete", printed, printed)
+        # The result line, not the menu: the tool menu always lists
+        # filter-branch, and filter-repo when it is installed.
+        self.assertIn("Tool used:         filter-branch", printed)
+        # The backup is a bundle outside the repository, not a branch (the
+        # tools rewrite it too): its path, how to restore it, and that it
+        # still holds the secrets.
+        bundles = _backup_bundles(self.repo)
+        self.assertEqual(1, len(bundles), bundles)
+        bundle = bundles[0]
+        self.assertIn("Backup:            " + bundle, printed)
+        self.assertIn("git clone %s <new folder>" % shlex.quote(bundle), printed)
+        self.assertIn("This file still holds the secrets", printed)
+        self.assertIn("keep it private", printed)
+        self.assertIn("delete it once the clean is checked", printed)
+        self.assertNotIn("Backup branch", printed)
+        self.assertNotIn("Not a restore point", printed)
+        self.assertNotIn("backup-before-clean", printed)
+        # The old menu printed "Force push" only in its "Next Steps", after
+        # the clean ran: the confirmation itself must warn about it, and
+        # about the backup file it is going to write.
+        confirmation = printed.split("Starting clean operation")[0].lower()
+        self.assertIn("force push", confirmation)
+        self.assertIn("commit the others first", confirmation)
+        self.assertNotIn("or stash", confirmation)
+        self.assertIn("backup bundle", confirmation)
+        self.assertIn("outside it", confirmation)
+        self.assertIn("still holds the secrets", confirmation)
+        self.assertNotIn("backup branch", confirmation)
+        self.assertEqual([], self.history_values_left())
+        # The bundle the menu printed restores the old history.
+        restored_parent = tempfile.TemporaryDirectory()
+        self.addCleanup(restored_parent.cleanup)
+        restored = os.path.join(restored_parent.name, "restored")
+        _git(restored_parent.name, "clone", "-q", bundle, restored)
+        restored_log = _git(restored, "log", "--all", "-p").stdout
+        self.assertEqual([], [v for v in VALUES if v not in restored_log])
+
+    @unittest.skipIf(not HAS_FILTER_REPO, "git-filter-repo not installed")
+    def test_a_confirmed_clean_with_auto_rewrites_history(self):
+        printed = _run_menu(
+            tui._clean_workflow, [self.scan_file, self.repo, "", "n", "yes", ""]
+        )
+        self.assertIn("Clean Complete", printed, printed)
+        # "Auto" picks filter-repo when it is installed (this test needs it).
+        self.assertIn("Tool used:         filter-repo", printed)
+        self.assertEqual([], self.history_values_left())
+
+    def test_ctrl_c_during_the_rewrite_says_history_may_have_been_rewritten(self):
+        # clean() returns no result when it is interrupted: the menu tells
+        # what to check.
+        with mock.patch.object(Cleaner, "clean", side_effect=KeyboardInterrupt):
+            printed = _run_menu(
+                tui._clean_workflow, [self.scan_file, self.repo, "", "n", "yes", ""]
+            )
+        self.assertIn("Clean cancelled", printed)
+        self.assertIn("History may already have been rewritten", printed)
+        self.assertIn("git log --all", printed)
+        # The backup is a bundle next to the repository (no backup branch
+        # any more): the message says where to look, and that it holds the
+        # secrets.
+        self.assertIn("backup bundle", printed)
+        self.assertIn("*-before-clean-*.bundle", printed)
+        self.assertIn("next to the repository", printed)
+        self.assertIn("It still holds the secrets", printed)
+        self.assertNotIn("backup-before-clean", printed)
+        self.assertNotIn("no restore point", printed)
+
+    def test_an_exception_during_the_rewrite_says_where_the_backup_is(self):
+        # clean() raised (here a UnicodeEncodeError, which _rewrite_history
+        # does not catch) instead of returning a result: the bundle it wrote
+        # first is not in a result, and still holds the secrets.
+        boom = UnicodeEncodeError("utf-8", "\ud800", 0, 1, "surrogates not allowed")
+        with mock.patch.object(Cleaner, "clean", side_effect=boom):
+            printed = _run_menu(
+                tui._clean_workflow, [self.scan_file, self.repo, "", "n", "yes", ""]
+            )
+        self.assertIn("Clean failed:", printed)
+        self.assertIn("History may already have been rewritten", printed)
+        self.assertIn("git log --all", printed)
+        self.assertIn("backup bundle", printed)
+        self.assertIn("*-before-clean-*.bundle", printed)
+        self.assertIn("next to the repository", printed)
+        self.assertIn("It still holds the secrets", printed)
+
+    def test_an_exception_during_a_dry_run_says_nothing_was_rewritten(self):
+        with mock.patch.object(Cleaner, "clean", side_effect=RuntimeError("boom")):
+            printed = _run_menu(tui._clean_workflow, [self.scan_file, self.repo, "", "", ""])
+        self.assertIn("Clean failed: boom", printed)
+        self.assertNotIn("rewritten", printed)
+        self.assertNotIn("bundle", printed)
+
+    def test_ctrl_c_during_a_dry_run_says_nothing_was_rewritten(self):
+        with mock.patch.object(Cleaner, "clean", side_effect=KeyboardInterrupt):
+            printed = _run_menu(tui._clean_workflow, [self.scan_file, self.repo, "", "", ""])
+        self.assertIn("Clean cancelled", printed)
+        self.assertNotIn("rewritten", printed)
+        self.assertNotIn("bundle", printed)
+
+    def test_a_dry_run_changes_nothing(self):
+        refs = _git(self.repo, "for-each-ref").stdout
+        status = self.status()
+        # scan file, repository, tool, dry run (default: yes), Enter
+        printed = _run_menu(tui._clean_workflow, [self.scan_file, self.repo, "", "", ""])
+        self.assertIn("Dry run", printed)
+        self.assertIn("Clean Complete", printed)
+        self.assertEqual(refs, _git(self.repo, "for-each-ref").stdout)
+        self.assertEqual(status, self.status())
+        self.assertEqual(sorted(VALUES), sorted(self.history_values_left()))
+        # No backup for a dry run: nothing is rewritten.
+        self.assertNotIn("Backup", printed)
+        self.assertEqual([], _backup_bundles(self.repo))
+
+    def test_a_failed_clean_still_gives_the_backup(self):
+        # The tool fails after the backup was written: the menu says so, and
+        # where the old history is.
+        with mock.patch.object(
+            Cleaner,
+            "_clean_with_filter_branch",
+            side_effect=subprocess.CalledProcessError(1, ["git", "filter-branch"]),
+        ):
+            printed = _run_menu(
+                tui._clean_workflow, [self.scan_file, self.repo, self.filter_branch_choice(), "n", "yes", ""]
+            )
+        self.assertIn("Clean Failed", printed, printed)
+        bundles = _backup_bundles(self.repo)
+        self.assertEqual(1, len(bundles), bundles)
+        self.assertIn("Backup:            " + bundles[0], printed)
+        self.assertIn("git clone", printed)
+        self.assertIn("still holds the secrets", printed)
+
+    @staticmethod
+    def filter_branch_choice():
+        """The answer that picks git-filter-branch, the last entry of the
+        tool menu."""
+        tools = tui.get_available_tools()
+        return str(2 + bool(tools["filter-repo"]) + bool(tools["bfg"]))
 
 
 class CleanMenuTest(_TempFileMixin, unittest.TestCase):
@@ -445,6 +1051,144 @@ class ScanOutputTest(_TempFileMixin, unittest.TestCase):
         path = os.path.join(self.temp_path("missing-dir"), "secrets.json")
         with self.assertRaises(OSError):
             tui.save_scan_result(result, path)
+
+    @staticmethod
+    def mode_of(path):
+        return stat.S_IMODE(os.stat(path).st_mode)
+
+    @unittest.skipUnless(POSIX_MODES, "no POSIX permission bits")
+    def test_save_scan_result_creates_a_private_file(self):
+        # The file holds the secret values in clear.
+        result = ScanResult(repository=".", branch="--all", secrets_found=0, total_values=0)
+        path = self.temp_path("secrets.json")
+        tui.save_scan_result(result, path)
+        self.assertEqual(0o600, self.mode_of(path))
+
+    @unittest.skipUnless(POSIX_MODES, "no POSIX permission bits")
+    def test_save_scan_result_makes_an_older_world_readable_file_private(self):
+        path = self.write_temp("secrets.json", "OLD CONTENT\n" * 100)
+        os.chmod(path, 0o644)
+        result = ScanResult(repository="/repo", branch="--all", secrets_found=0, total_values=0)
+        tui.save_scan_result(result, path)
+        self.assertEqual(0o600, self.mode_of(path))
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        self.assertNotIn("OLD CONTENT", text)  # truncated, not overwritten in place
+        self.assertEqual(result.to_dict(), json.loads(text))
+
+    def test_save_scan_result_writes_utf8_and_unix_newlines(self):
+        # Same bytes as before the file was made private.
+        result = ScanResult(repository="/r\u00e9po", branch="--all", secrets_found=0, total_values=0)
+        path = self.temp_path("secrets.json")
+        tui.save_scan_result(result, path)
+        with open(path, "rb") as f:
+            data = f.read()
+        self.assertEqual(json.dumps(result.to_dict(), indent=2).encode("ascii"), data)
+        self.assertNotIn(b"\r", data)
+
+
+class OpenPrivateTest(_TempFileMixin, unittest.TestCase):
+    """scanner.open_private: the file a scan writes, owner-only."""
+
+    def test_a_new_file_is_private_whatever_the_umask(self):
+        path = self.temp_path("out.jsonl")
+        old = os.umask(0) if POSIX_MODES else None
+        try:
+            with scanner.open_private(path) as f:
+                f.write("line\n")
+        finally:
+            if old is not None:
+                os.umask(old)
+        with open(path, encoding="utf-8") as f:
+            self.assertEqual("line\n", f.read())
+        if POSIX_MODES:
+            self.assertEqual(0o600, stat.S_IMODE(os.stat(path).st_mode))
+
+    @unittest.skipUnless(POSIX_MODES, "no POSIX permission bits")
+    def test_an_older_file_is_truncated_and_made_private(self):
+        path = self.write_temp("out.jsonl", "old secret\n")
+        os.chmod(path, 0o666)
+        with scanner.open_private(path) as f:
+            self.assertEqual(0, os.fstat(f.fileno()).st_size)
+            self.assertEqual(0o600, stat.S_IMODE(os.fstat(f.fileno()).st_mode))
+        self.assertEqual(0o600, stat.S_IMODE(os.stat(path).st_mode))
+
+    @unittest.skipUnless(POSIX_MODES, "no POSIX permission bits")
+    def test_a_device_is_written_not_changed(self):
+        # A user may name /dev/null as the output: its mode is not ours to set.
+        with scanner.open_private(os.devnull) as f:
+            f.write("discarded\n")
+
+    @unittest.skipUnless(POSIX_MODES, "no POSIX permission bits")
+    def test_a_mode_that_cannot_be_set_raises_and_leaves_no_descriptor_open(self):
+        path = self.temp_path("out.jsonl")
+        closed = []
+        real_close = os.close
+
+        def recording_close(fd):
+            closed.append(fd)
+            real_close(fd)
+
+        with mock.patch.object(os, "fchmod", side_effect=PermissionError(1, "Operation not permitted")):
+            with mock.patch.object(os, "close", side_effect=recording_close):
+                with self.assertRaises(PermissionError):
+                    scanner.open_private(path)
+        self.assertEqual(1, len(closed))
+
+    def test_a_file_that_cannot_be_created_raises(self):
+        with self.assertRaises(OSError):
+            scanner.open_private(os.path.join(self.temp_path("missing-dir"), "out.jsonl"))
+
+
+@unittest.skipIf(not HAS_GIT, "git not available")
+class StreamOutputModeTest(_FlowRepoMixin, unittest.TestCase):
+    """Every stream scan writes its JSONL file, with the secret values in
+    clear, with mode 0600: the three sources, a file that is new or that
+    existed with 0644."""
+
+    def setUp(self):
+        self.make_flow_repo()
+
+    def scan(self, out, source):
+        tui.run_scan(self.scanner, self.repo, "stream", source, out, ScanOptions())
+
+    @unittest.skipUnless(POSIX_MODES, "no POSIX permission bits")
+    def test_a_new_stream_file_is_private(self):
+        for source in ("history", "current", "both"):
+            with self.subTest(source=source):
+                out = self.out_path("secrets.jsonl")
+                self.scan(out, source)
+                self.assertTrue(_read_jsonl(out))
+                self.assertEqual(0o600, stat.S_IMODE(os.stat(out).st_mode))
+
+    @unittest.skipUnless(POSIX_MODES, "no POSIX permission bits")
+    def test_an_older_world_readable_stream_file_becomes_private(self):
+        for source in ("history", "current", "both"):
+            with self.subTest(source=source):
+                out = self.out_path("secrets.jsonl")
+                with open(out, "w", encoding="utf-8") as f:
+                    f.write('{"value": "OLD CONTENT"}\n')
+                os.chmod(out, 0o644)
+                self.scan(out, source)
+                self.assertEqual(0o600, stat.S_IMODE(os.stat(out).st_mode))
+                entries = _read_jsonl(out)
+                self.assertTrue(entries)
+                self.assertNotIn("OLD CONTENT", [e["value"] for e in entries])
+
+    @unittest.skipUnless(POSIX_MODES, "no POSIX permission bits")
+    def test_the_full_scan_of_the_menu_is_private_too(self):
+        # The Full mode writes its JSON file with save_scan_result.
+        for existing in (False, True):
+            with self.subTest(existing_file=existing):
+                out = self.out_path("secrets.json")
+                if existing:
+                    with open(out, "w", encoding="utf-8") as f:
+                        f.write("{}")
+                    os.chmod(out, 0o644)
+                tui.run_scan(self.scanner, self.repo, "full", "both", out, ScanOptions())
+                self.assertEqual(0o600, stat.S_IMODE(os.stat(out).st_mode))
+                with open(out, encoding="utf-8") as f:
+                    self.assertEqual(4, json.load(f)["secretsFound"])
 
 
 class AnalyzeJsonTest(_TempFileMixin, unittest.TestCase):

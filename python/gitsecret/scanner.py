@@ -1,7 +1,9 @@
 import json
 import os
 import re
+import stat
 import subprocess
+import tempfile
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -118,6 +120,29 @@ class ScanOptions:
 
 
 # Helper Functions
+
+def open_private(path: str, encoding: Optional[str] = None, newline: Optional[str] = None):
+    """open(path, "w", encoding=encoding, newline=newline), for a file that
+    holds secret values in clear (a scan output file): created with mode
+    0600, and set to 0600 when it already existed with other permissions
+    (0644 from an earlier run). The file is truncated before the mode is
+    changed, so the old content is never exposed longer than it already was
+    and the new one is only written once the file is private. A file that is
+    not a regular file (a pipe, /dev/null) is left as it is; no mode on
+    Windows. Raises OSError, and then closes what it opened.
+    """
+    # O_BINARY: on Windows os.open translates "\n" itself, and the text layer
+    # of os.fdopen would translate it a second time.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        if hasattr(os, "fchmod") and stat.S_ISREG(os.fstat(fd).st_mode):
+            os.fchmod(fd, 0o600)
+    except BaseException:
+        os.close(fd)
+        raise
+    return os.fdopen(fd, "w", encoding=encoding, newline=newline)
+
 
 def mask_secret(value: str) -> str:
     """Mask a secret value: show first 2 and last 2 chars, replace middle with asterisks."""
@@ -632,7 +657,7 @@ class Scanner:
         keywords = self.config.get_all_keywords()
         seen: Set[str] = set()
 
-        with open(output_path, 'w') as f:
+        with open_private(output_path) as f:
             for i, keyword in enumerate(keywords):
                 self._stream_keyword(repo_path, keyword, opts.branch, f, seen)
 
@@ -847,7 +872,7 @@ class Scanner:
 
         seen: Set[str] = set()
 
-        with open(output_path, 'w') as f:
+        with open_private(output_path) as f:
             for root, dirs, files in os.walk(repo_path):
                 if ".git" in dirs:
                     dirs.remove(".git")
@@ -962,48 +987,47 @@ class Scanner:
         )
 
     def scan_both_stream(self, repo_path: str, output_path: str, opts: ScanOptions) -> None:
-        """Stream both history and current to JSONL.
+        """Stream the working tree, then history, to one JSONL file.
+
+        The working-tree lines (scan_current_stream, commit "HEAD") come
+        first, as in the Go ScanBothStream, then the history lines
+        (scan_stream). Each pass is deduplicated on its own (file|key|value).
+        A value that is in the working tree and in history therefore gets a
+        "HEAD" line and a line with the commit that added it:
+        load_secrets_from_jsonl gives "both", and the clean rewrites history
+        too. With one set over both passes, as in Go, a .env committed once
+        and never changed gave only "HEAD" lines, loaded as "current", and
+        its clean left every commit as it was.
+
+        output_path is opened (emptied) first: a file that cannot be written
+        fails before the scan, and an older output in the repository is not
+        read by the working-tree pass. Each pass writes to a file of its own
+        in a temp directory outside the repository, removed at the end: next
+        to output_path, often inside the repository, the working-tree pass
+        would read it.
 
         Args:
             repo_path: Path to git repository
             output_path: Output JSONL file path
             opts: Scan options
         """
-        seen: Set[str] = set()
+        seen_current: Set[str] = set()
+        seen_history: Set[str] = set()
 
-        with open(output_path, 'w') as f:
-            # First stream history
-            temp_file = output_path + ".tmp"
-            self.scan_stream(repo_path, temp_file, opts)
+        with open_private(output_path) as f, tempfile.TemporaryDirectory(prefix="gitsecret-scan-") as tmp:
+            current_part = os.path.join(tmp, "current.jsonl")
+            history_part = os.path.join(tmp, "history.jsonl")
+            self.scan_current_stream(repo_path, current_part)
+            self.scan_stream(repo_path, history_part, opts)
 
-            with open(temp_file, 'r') as tmp:
-                for line in tmp:
-                    entry = json.loads(line)
-                    dedup = f"{entry['file']}|{entry['key']}|{entry['value']}"
-                    if dedup not in seen:
-                        seen.add(dedup)
-                        f.write(line)
-
-            try:
-                os.remove(temp_file)
-            except Exception:
-                pass
-
-            # Then stream current
-            self.scan_current_stream(repo_path, temp_file)
-
-            with open(temp_file, 'r') as tmp:
-                for line in tmp:
-                    entry = json.loads(line)
-                    dedup = f"{entry['file']}|{entry['key']}|{entry['value']}"
-                    if dedup not in seen:
-                        seen.add(dedup)
-                        f.write(line)
-
-            try:
-                os.remove(temp_file)
-            except Exception:
-                pass
+            for part, seen in ((current_part, seen_current), (history_part, seen_history)):
+                with open(part, 'r') as lines:
+                    for line in lines:
+                        entry = json.loads(line)
+                        dedup = f"{entry['file']}|{entry['key']}|{entry['value']}"
+                        if dedup not in seen:
+                            seen.add(dedup)
+                            f.write(line)
 
     @staticmethod
     def get_all_values(scan_result: ScanResult) -> List[str]:

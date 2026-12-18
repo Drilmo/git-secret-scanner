@@ -1,4 +1,5 @@
 import gc
+import glob
 import io
 import json
 import os
@@ -83,6 +84,29 @@ def _isolate_git_env(test):
     test.addCleanup(patcher.stop)
     for name in _GIT_LOCAL_ENV_VARS:
         os.environ.pop(name, None)
+
+
+def _backup_bundles(repo, temp_dir=None):
+    """The backup bundles Cleaner.clean wrote for the repository repo
+    ("<name>-before-clean-*.bundle"): in its parent directory, where they go,
+    and in the temp directory, where they go when the parent cannot be
+    written."""
+    real = os.path.realpath(repo)
+    pattern = glob.escape(os.path.basename(real)) + "-before-clean-*.bundle"
+    found = set()
+    for directory in (os.path.dirname(real), temp_dir or tempfile.gettempdir()):
+        # Real paths: on macOS /var/folders is /private/var/folders, and the
+        # two spellings of the same directory must not list a file twice.
+        directory = os.path.realpath(directory)
+        found.update(glob.glob(os.path.join(glob.escape(directory), pattern)))
+    return sorted(found)
+
+
+def _remove_backup_bundles(repo, temp_dir):
+    """Delete what _backup_bundles lists: a clean writes its backup next to
+    the test repository, in the shared temp directory."""
+    for path in _backup_bundles(repo, temp_dir):
+        os.remove(path)
 
 
 @unittest.skipIf(shutil.which("git") is None, "git not available")
@@ -415,6 +439,9 @@ class _TempRepoMixin:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.repo = tmp.name
+        # A clean writes its backup bundle in the parent of the repository,
+        # here the shared temp directory: removed with the repository.
+        self.addCleanup(_remove_backup_bundles, self.repo, tempfile.gettempdir())
 
         _git(self.repo, "init", "-q")
         _git(self.repo, "config", "user.name", "Test")
