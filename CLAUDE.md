@@ -11,6 +11,8 @@ go test -v ./...                          # Run all tests
 go test -v ./internal/config/             # Run config tests only
 ```
 
+The history-cleaning tests (`internal/cleaner`, `internal/tui`) need `git-filter-repo`, and `perl` for git-filter-branch, on PATH. Without them they are skipped. They set `GIT_CONFIG_GLOBAL=/dev/null` themselves.
+
 Production build with version injection:
 ```bash
 GOOS=linux GOARCH=amd64 go build -ldflags "-s -w -X main.version=$VERSION" -o dist/gitsecret-linux-amd64 ./cmd/gitsecret
@@ -37,7 +39,7 @@ Go 1.23 single-binary CLI tool with an interactive TUI for scanning, analyzing, 
 
 1. **Scan**: User configures scan via TUI form → `scanner` runs `git log -G` per keyword (case-insensitive unless `caseSensitive`) → extracts key-value pairs using configurable regex patterns → outputs JSON or JSONL.
 2. **Analyze**: Reads scan output file → aggregates statistics → displays in TUI or exports CSV.
-3. **Clean**: Reads scan results → uses selected cleaning tool to rewrite git history → replaces secret values in matching files.
+3. **Clean**: Reads scan results → for history/both, refuses if tracked files outside the results have uncommitted changes (listed ones are set aside and put back) → rewrites git history with the selected tool (git-filter-repo gets `--force` once the TUI's confirmation is accepted) → only then replaces secret values in the listed current files, and fails if one still holds a secret.
 
 ### Configuration Resolution Order
 
@@ -55,4 +57,4 @@ The TUI uses a `viewState` enum with 14 states (e.g., `viewMenu`, `viewScanForm`
 
 ## CI
 
-GitHub Actions (`.github/workflows/ci.yml`) runs `go test` and `go build` on push/PR to main. Release builds trigger on version tags and produce cross-platform binaries (linux/macOS/windows, amd64/arm64).
+GitHub Actions (`.github/workflows/ci.yml`) installs git-filter-repo (so the cleaning tests run), then runs `go test`, `go build` and the Python tests on push/PR to main. Release builds trigger on version tags and produce cross-platform binaries (linux/macOS/windows, amd64/arm64).
