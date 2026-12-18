@@ -5,6 +5,21 @@ import unittest
 
 from gitsecret.config import default_config, load
 
+# config/patterns.default.json, from python/tests/.
+PATTERNS_DEFAULT_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "..", "config", "patterns.default.json"
+)
+
+# Top-level keys read by the loaders (camelCase, as in the Go json tags).
+CONFIG_KEYS = {
+    "extractionPatterns",
+    "keywords",
+    "ignoredValues",
+    "ignoredFiles",
+    "excludeBinaryExtensions",
+    "settings",
+}
+
 
 class IgnoredValuesTest(unittest.TestCase):
     def test_keeps_real_secrets(self):
@@ -92,6 +107,72 @@ class IgnoredValuesTest(unittest.TestCase):
         for value in ["MyExample1", "Testing123!", "Passxxx99"]:
             with self.subTest(value=value):
                 self.assertFalse(cfg.should_ignore_value(value))
+
+
+class PatternsDefaultTemplateTest(unittest.TestCase):
+    """config/patterns.default.json holds the values of default_config(), in
+    the same order. Description texts are not compared (the template keeps
+    its own wording), but each item needs one."""
+
+    @classmethod
+    def setUpClass(cls):
+        with open(PATTERNS_DEFAULT_PATH, encoding="utf-8") as f:
+            cls.raw = json.load(f)
+
+    def test_top_level_keys(self):
+        keys = {k for k in self.raw if not k.startswith(("$", "_"))}
+        self.assertEqual(keys, CONFIG_KEYS)
+
+    def test_extraction_patterns(self):
+        raw = self.raw["extractionPatterns"]
+        want = default_config().extraction_patterns
+        self.assertEqual([p["name"] for p in raw], [p.name for p in want])
+        for item, ep in zip(raw, want):
+            with self.subTest(pattern=ep.name):
+                self.assertEqual(item["pattern"], ep.pattern)
+                self.assertEqual(item["valueGroup"], ep.value_group)
+                self.assertTrue(item.get("description"), "empty description")
+
+    def test_keywords(self):
+        raw = self.raw["keywords"]
+        want = default_config().keywords
+        self.assertEqual([k["name"] for k in raw], [k.name for k in want])
+        for item, group in zip(raw, want):
+            with self.subTest(group=group.name):
+                self.assertEqual(item["patterns"], group.patterns)
+                self.assertTrue(item.get("description"), "empty description")
+
+    def test_string_lists(self):
+        cfg = default_config()
+        for key, attr in [
+            ("ignoredValues", "ignored_values"),
+            ("ignoredFiles", "ignored_files"),
+            ("excludeBinaryExtensions", "exclude_binary_extensions"),
+        ]:
+            with self.subTest(field=key):
+                self.assertEqual(self.raw[key], getattr(cfg, attr))
+
+    def test_settings(self):
+        s = default_config().settings
+        self.assertEqual(
+            self.raw["settings"],
+            {
+                "minSecretLength": s.min_secret_length,
+                "maxSecretLength": s.max_secret_length,
+                "caseSensitive": s.case_sensitive,
+            },
+        )
+
+    def test_load_matches_default_config(self):
+        got = load(PATTERNS_DEFAULT_PATH)
+        want = default_config()
+        # Only the description texts may differ.
+        for cfg in (got, want):
+            for p in cfg.extraction_patterns:
+                p.description = ""
+            for k in cfg.keywords:
+                k.description = ""
+        self.assertEqual(got, want)
 
 
 if __name__ == "__main__":

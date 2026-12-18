@@ -32,7 +32,7 @@ Cette implémentation utilise **exclusivement** la bibliothèque standard de Pyt
 
 ### Compatibilité
 
-- **Python 3.8+** (recommandé : Python 3.10 ou plus récent)
+- **Python 3.10+**
 - Fonctionne sur Linux, macOS, et Windows
 - Compatible avec les systèmes CI/CD majeurs (Jenkins, GitLab CI, GitHub Actions, Azure Pipelines)
 
@@ -42,14 +42,14 @@ Cette implémentation utilise **exclusivement** la bibliothèque standard de Pyt
 
 Avant de déployer Git Secret Scanner dans votre environnement, vérifiez les éléments suivants :
 
-### 2.1 Python 3.8+
+### 2.1 Python 3.10+
 
 Vérifiez la version installée :
 ```bash
 python3 --version
 ```
 
-Si une version antérieure à 3.8 est installée, téléchargez et installez une version plus récente depuis [python.org](https://www.python.org).
+Si une version antérieure à 3.10 est installée, téléchargez et installez une version plus récente depuis [python.org](https://www.python.org).
 
 ### 2.2 Git
 
@@ -583,7 +583,7 @@ brew install python@3.10
 # Vérifiez votre version
 python3 --version
 
-# Installez Python 3.8+
+# Installez Python 3.10+
 # Puis utilisez explicitement la bonne version
 python3.10 gitsecret.py scan
 ```
@@ -803,7 +803,7 @@ Pour les contributions ou découvertes de vulnérabilités :
 
 Avant de déployer en production, vérifiez :
 
-- [ ] Python 3.8+ installé et testé
+- [ ] Python 3.10+ installé et testé
 - [ ] Git installé et accessible
 - [ ] Sources téléchargées ou transférées avec succès
 - [ ] Permissions d'accès vérifiées (utilisateur dédié si possible)

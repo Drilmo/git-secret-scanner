@@ -2,7 +2,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Go-1.21+-00ADD8?style=for-the-badge&logo=go" alt="Go">
-  <img src="https://img.shields.io/badge/Python-3.8+-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python">
+  <img src="https://img.shields.io/badge/Python-3.10+-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python">
   <img src="https://img.shields.io/badge/Charm-TUI-FF69B4?style=for-the-badge" alt="Charm">
   <img src="https://img.shields.io/badge/License-MIT-green?style=for-the-badge" alt="License">
 </p>
@@ -14,7 +14,7 @@ Available in **two versions**:
 | Version | Requirements | Interface | Dependencies |
 |---------|-------------|-----------|-------------|
 | **Go** (original) | Go 1.21+ | Rich TUI (Bubbletea) | Charm ecosystem |
-| **Python** (enterprise) | Python 3.8+ | Interactive CLI | **Zero** (standard library only) |
+| **Python** (enterprise) | Python 3.10+ | Interactive CLI | **Zero** (standard library only) |
 
 The Python version is designed for **enterprise environments** where Go or pre-built binaries are not available. See [ENTERPRISE.md](ENTERPRISE.md) for deployment details.
 
@@ -86,7 +86,7 @@ python3 gitsecret.py
 python3 -m gitsecret
 ```
 
-No `pip install`, no compilation, no internet access required. Python 3.8+ only.
+No `pip install`, no compilation, no internet access required. Python 3.10+ only.
 
 ### Install git-filter-repo (optional, recommended for cleaning)
 
