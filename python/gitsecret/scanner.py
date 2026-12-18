@@ -168,6 +168,29 @@ class Scanner:
 
         return None, None, False
 
+    def _git_log_cmd(self, keyword: str, branch: str) -> List[str]:
+        """Build the git log pickaxe command for keyword.
+
+        git log -S is case-sensitive: -i makes it honour
+        settings.case_sensitive == False. All exclusion pathspecs follow a
+        single "--": git reads a second "--" as a literal path and then
+        returns no commit.
+        """
+        cmd = ["git", "log", branch, f"-S{keyword}"]
+        if not self.config.settings.case_sensitive:
+            cmd.append("-i")
+        cmd.extend(["--pretty=format:COMMIT_START|%H|%an|%aI", "-p"])
+        if self.config.exclude_binary_extensions:
+            cmd.append("--")
+            cmd.extend(f":!*{ext}" for ext in self.config.exclude_binary_extensions)
+        return cmd
+
+    def _keyword_in_line(self, keyword: str, line: str) -> bool:
+        """Line filter matching the pickaxe: case-insensitive unless configured."""
+        if self.config.settings.case_sensitive:
+            return keyword in line
+        return keyword.lower() in line.lower()
+
     def scan(self, repo_path: str, opts: ScanOptions) -> ScanResult:
         """Full scan using git log -S per keyword with parallel processing.
 
@@ -244,15 +267,7 @@ class Scanner:
         """
         try:
             # Build git command
-            git_cmd = [
-                "git", "log", branch, f"-S{keyword}",
-                "--pretty=format:COMMIT_START|%H|%an|%aI",
-                "-p"
-            ]
-
-            # Add file exclusions based on ignored extensions
-            for ext in self.config.exclude_binary_extensions:
-                git_cmd.extend(["--", f":!*{ext}"])
+            git_cmd = self._git_log_cmd(keyword, branch)
 
             # Run git command
             process = subprocess.Popen(
@@ -287,7 +302,7 @@ class Scanner:
 
                 # Parse content lines
                 elif line.startswith("+") and not line.startswith("+++"):
-                    if current_file and keyword in line:
+                    if current_file and self._keyword_in_line(keyword, line):
                         content = line[1:]  # Remove leading +
 
                         # Extract key-value pair
@@ -404,14 +419,7 @@ class Scanner:
             seen: Set to track already-written entries for deduplication
         """
         try:
-            git_cmd = [
-                "git", "log", branch, f"-S{keyword}",
-                "--pretty=format:COMMIT_START|%H|%an|%aI",
-                "-p"
-            ]
-
-            for ext in self.config.exclude_binary_extensions:
-                git_cmd.extend(["--", f":!*{ext}"])
+            git_cmd = self._git_log_cmd(keyword, branch)
 
             process = subprocess.Popen(
                 git_cmd,
@@ -442,7 +450,7 @@ class Scanner:
                         current_file = match.group(1)
 
                 elif line.startswith("+") and not line.startswith("+++"):
-                    if current_file and keyword in line:
+                    if current_file and self._keyword_in_line(keyword, line):
                         content = line[1:]
 
                         key, value, found = self.extract_key_value(content)
