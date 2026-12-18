@@ -25,10 +25,16 @@ jobs:
         run: go build -v ./cmd/gitsecret
 
   python:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        python-version: ['3.8', '3.12']
+        include:
+          # setup-python has no Python 3.8 build for ubuntu-latest (26.04);
+          # ubuntu-24.04 is the newest image that still provides it.
+          - python-version: '3.8'
+            os: ubuntu-24.04
+          - python-version: '3.12'
+            os: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
