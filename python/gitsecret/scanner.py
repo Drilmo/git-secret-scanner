@@ -4,7 +4,7 @@ import re
 import subprocess
 import threading
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple, Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -131,6 +131,22 @@ def mask_secret(value: str) -> str:
     return first_two + ("*" * num_asterisks) + last_two
 
 
+def _instant(date: str) -> datetime:
+    """Parse an ISO 8601 date into a comparable instant.
+
+    git's %aI dates carry each author's UTC offset, so comparing them as
+    strings can misorder them (10:00+05:00 is before 08:00+00:00). Naive
+    dates are taken as UTC; unparsable or empty ones sort first.
+    """
+    try:
+        parsed = datetime.fromisoformat(date)
+    except (TypeError, ValueError):
+        return datetime.min.replace(tzinfo=timezone.utc)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
 # Scanner Class
 
 class Scanner:
@@ -206,8 +222,8 @@ class Scanner:
         # Collect all keywords from config
         keywords = self.config.get_all_keywords()
 
-        # Shared index for results
-        index: Dict[str, Dict[str, SecretValue]] = {}
+        # Shared index: file -> key -> value -> SecretValue
+        index: Dict[str, Dict[str, Dict[str, SecretValue]]] = {}
         lock = threading.Lock()
 
         # Parallel processing
@@ -236,7 +252,8 @@ class Scanner:
 
         # Build result
         secrets = self._build_secrets(index)
-        total_values = sum(len(v) for v in index.values())
+        # One per distinct (file, key, value), like the Go countTotalValues.
+        total_values = sum(s.change_count for s in secrets)
 
         result = ScanResult(
             repository=repo_path,
@@ -272,12 +289,17 @@ class Scanner:
             # Run git command. stderr is discarded: nobody reads it, and an
             # unread PIPE could fill up and block git. The with block closes the
             # pipes and reaps the process, also when parsing raises.
+            # git prints file contents as raw bytes: strict UTF-8 decoding
+            # raised UnicodeDecodeError on the first non-UTF-8 byte, and the
+            # except below then dropped the rest of the output. "replace"
+            # turns such bytes into U+FFFD, as Go's json.Marshal does.
             with subprocess.Popen(
                 git_cmd,
                 cwd=repo_path,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
-                text=True
+                encoding="utf-8",
+                errors="replace",
             ) as process:
                 current_file = None
                 current_commit = None
@@ -322,7 +344,16 @@ class Scanner:
                                     file_index = index[current_file]
 
                                     if key not in file_index:
-                                        file_index[key] = SecretValue(
+                                        file_index[key] = {}
+
+                                    # One SecretValue per distinct value, like
+                                    # the Go index: a key whose value changes
+                                    # keeps all its values, each with its own
+                                    # commits.
+                                    key_values = file_index[key]
+
+                                    if value not in key_values:
+                                        key_values[value] = SecretValue(
                                             value=value,
                                             masked_value=masked,
                                             commits=[],
@@ -331,26 +362,32 @@ class Scanner:
                                             last_seen=""
                                         )
 
-                                    secret_value = file_index[key]
+                                    secret_value = key_values[value]
                                     if current_commit not in secret_value.commits:
                                         secret_value.commits.append(current_commit)
                                     if current_author not in secret_value.authors:
                                         secret_value.authors.append(current_author)
 
-                                    if not secret_value.first_seen or current_date < secret_value.first_seen:
+                                    if not secret_value.first_seen or _instant(current_date) < _instant(secret_value.first_seen):
                                         secret_value.first_seen = current_date
-                                    if not secret_value.last_seen or current_date > secret_value.last_seen:
+                                    if not secret_value.last_seen or _instant(current_date) > _instant(secret_value.last_seen):
                                         secret_value.last_seen = current_date
 
         except Exception:
             pass
 
-    def _build_secrets(self, index: Dict[str, Dict[str, SecretValue]]) -> List[Secret]:
-        """Convert index dict to sorted Secret list."""
+    def _build_secrets(self, index: Dict[str, Dict[str, Dict[str, SecretValue]]]) -> List[Secret]:
+        """Convert index dict to sorted Secret list.
+
+        index maps file -> key -> value -> SecretValue. Like the Go
+        buildSecrets, each distinct value is one history entry, oldest
+        first; change_count is the number of values and total_occurrences
+        the number of commits over all of them.
+        """
         secrets = []
 
         for file_path, key_values in index.items():
-            for key, secret_value in key_values.items():
+            for key, values in key_values.items():
                 # Determine type from config
                 secret_type = "unknown"
                 for keyword_group in self.config.keywords:
@@ -358,14 +395,22 @@ class Scanner:
                         secret_type = keyword_group.name
                         break
 
+                history = sorted(values.values(), key=lambda v: _instant(v.first_seen))
+
+                authors: List[str] = []
+                for secret_value in history:
+                    for author in secret_value.authors:
+                        if author not in authors:
+                            authors.append(author)
+
                 secret = Secret(
                     file=file_path,
                     key=key,
                     type=secret_type,
-                    change_count=len(secret_value.commits),
-                    total_occurrences=len(secret_value.commits),
-                    authors=secret_value.authors,
-                    history=[secret_value]
+                    change_count=len(history),
+                    total_occurrences=sum(len(v.commits) for v in history),
+                    authors=authors,
+                    history=history
                 )
                 secrets.append(secret)
 
@@ -422,13 +467,15 @@ class Scanner:
 
             # stderr is discarded: nobody reads it, and an unread PIPE could
             # fill up and block git. The with block closes the pipes and reaps
-            # the process, also when parsing raises.
+            # the process, also when parsing raises. Non-UTF-8 bytes become
+            # U+FFFD instead of stopping the scan (see _search_keyword).
             with subprocess.Popen(
                 git_cmd,
                 cwd=repo_path,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
-                text=True
+                encoding="utf-8",
+                errors="replace",
             ) as process:
                 current_file = None
                 current_commit = None
@@ -501,7 +548,7 @@ class Scanner:
         """
         repo_path = str(Path(repo_path).resolve())
 
-        index: Dict[str, Dict[str, SecretValue]] = {}
+        index: Dict[str, Dict[str, Dict[str, SecretValue]]] = {}
 
         # Collect keywords
         keywords = self.config.get_all_keywords()
@@ -543,8 +590,11 @@ class Scanner:
                                             index[rel_path] = {}
 
                                         if key not in index[rel_path]:
+                                            index[rel_path][key] = {}
+
+                                        if value not in index[rel_path][key]:
                                             now_iso = datetime.now().isoformat()
-                                            index[rel_path][key] = SecretValue(
+                                            index[rel_path][key][value] = SecretValue(
                                                 value=value,
                                                 masked_value=mask_secret(value),
                                                 commits=[],
@@ -556,7 +606,7 @@ class Scanner:
                     continue
 
         secrets = self._build_secrets(index)
-        total_values = sum(len(v) for v in index.values())
+        total_values = sum(s.change_count for s in secrets)
 
         return ScanResult(
             repository=repo_path,
