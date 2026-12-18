@@ -160,16 +160,90 @@ def _escape_ere(text: str) -> str:
     return "".join("\\" + ch if ch in _ERE_SPECIAL_CHARS else ch for ch in text)
 
 
-def _git_log_env() -> Dict[str, str]:
-    """Environment of the git log subprocess: os.environ with LC_ALL=C.
+def _git_log_env(keyword: str, case_sensitive: bool) -> Dict[str, str]:
+    """Environment of the git log subprocess: os.environ, with LC_ALL=C unless
+    that would change what git matches.
 
     Under a UTF-8 locale, git -G on macOS skips a changed line that holds a
     non-UTF-8 byte before the keyword (git -S did not). In the C locale the
-    regex matches bytes; -i then folds ASCII letters only, as -S -i did.
+    regex matches bytes, which loses nothing for a case-sensitive search or
+    an ASCII keyword. A non-ASCII keyword searched with -i (case-insensitive
+    config) keeps the user's locale instead: only a locale-aware git folds
+    the case of its letters (clé finds CLÉ), as git -S -i did. The macOS skip
+    of such a line then remains.
     """
     env = dict(os.environ)
-    env["LC_ALL"] = "C"
+    if case_sensitive or keyword.isascii():
+        env["LC_ALL"] = "C"
     return env
+
+
+# What follows a backslash in a path that git C-quotes (git's quote_c_style):
+# the control characters that have a letter, the double quote and the
+# backslash. Any other special byte is written as three octal digits.
+_C_ESCAPES = {
+    "a": 0x07, "b": 0x08, "t": 0x09, "n": 0x0A, "v": 0x0B, "f": 0x0C,
+    "r": 0x0D, '"': 0x22, "\\": 0x5C,
+}
+# Three octal digits, the first at most 3: one byte, \000 to \377.
+_OCTAL_ESCAPE = re.compile(r"[0-3][0-7]{2}")
+
+
+def _c_unquote(quoted: str) -> Optional[str]:
+    """Decode a path that git C-quoted ("we\\"ird.env", "t\\tab.env", with the
+    surrounding double quotes), or return None when quoted is not one.
+
+    An octal escape is one byte, not one character: git writes a path byte by
+    byte, so the escapes of a multi-byte character (\\303\\251) are put back
+    into bytes and the whole path is decoded as UTF-8, with errors="replace"
+    like the rest of the git output.
+    """
+    if len(quoted) < 2 or quoted[0] != '"' or quoted[-1] != '"':
+        return None
+    body = quoted[1:-1]
+    raw = bytearray()
+    i = 0
+    while i < len(body):
+        ch = body[i]
+        i += 1
+        if ch == '"':
+            # A double quote inside the path is always escaped.
+            return None
+        if ch != "\\":
+            raw += ch.encode("utf-8", errors="replace")
+            continue
+        if i >= len(body):
+            # A lone backslash: the closing quote was escaped.
+            return None
+        octal = _OCTAL_ESCAPE.match(body, i)
+        if octal:
+            raw.append(int(octal.group(), 8))
+            i += 3
+        elif body[i] in _C_ESCAPES:
+            raw.append(_C_ESCAPES[body[i]])
+            i += 1
+        else:
+            return None
+    return bytes(raw).decode("utf-8", errors="replace")
+
+
+def _parse_diff_path(line: str) -> Optional[str]:
+    """Return the path of a "diff --git" header line, or None when it has none.
+
+    The path is read from the "b/" side. git quotes a path that holds a
+    double quote, a backslash or a control character (a tab...), even with
+    core.quotePath=false: the header is then 'diff --git "a/x" "b/x"' and the
+    path is C-unquoted. A header with no quoted "b/" side is read up to the
+    end of the line from the first " b/".
+    """
+    idx = line.find(' "b/')
+    if idx != -1:
+        path = _c_unquote(line[idx + 1:])
+        if path is None or len(path) <= len("b/"):
+            return None
+        return path[len("b/"):]
+    match = re.search(r" b/(.+)$", line)
+    return match.group(1) if match else None
 
 
 # Scanner Class
@@ -223,16 +297,27 @@ class Scanner:
         it honour settings.case_sensitive == False, like _keyword_in_line.
 
         -c core.quotePath=false makes git print a non-ASCII path as it is
-        (é.env) instead of a quoted name with octal escapes, which the
-        " b/" parser would miss. All exclusion pathspecs follow a single
+        (é.env) instead of a quoted name with octal escapes. A path with a
+        double quote, a backslash or a control character is still quoted:
+        _parse_diff_path reads it. All exclusion pathspecs follow a single
         "--": git reads a second "--" as a literal path and then returns no
         commit.
+
+        --no-color, --src-prefix=a/ and --dst-prefix=b/ pin the diff format
+        the parsers read, whatever the user's git config says: color.ui=always
+        wraps the "+" and "diff --git" lines in ANSI codes, and
+        diff.noprefix=true drops the " b/" that precedes the file name.
+        --root shows the root commit as a diff whatever log.showRoot says:
+        with log.showRoot=false, a secret added by the first commit of a
+        branch would never be listed.
         """
         cmd = ["git", "-c", "core.quotePath=false", "log", branch,
                "-G" + _escape_ere(keyword)]
         if not self.config.settings.case_sensitive:
             cmd.append("-i")
-        cmd.extend(["--pretty=format:COMMIT_START|%H|%an|%aI", "-p"])
+        cmd.extend(["--pretty=format:COMMIT_START|%H|%an|%aI", "-p",
+                    "--no-color", "--root",
+                    "--src-prefix=a/", "--dst-prefix=b/"])
         if self.config.exclude_binary_extensions:
             cmd.append("--")
             cmd.extend(f":!*{ext}" for ext in self.config.exclude_binary_extensions)
@@ -245,7 +330,7 @@ class Scanner:
         return keyword.lower() in line.lower()
 
     def scan(self, repo_path: str, opts: ScanOptions) -> ScanResult:
-        """Full scan using git log -G per keyword (see _git_log_cmd) with parallel processing.
+        """Full scan using git log -G per keyword (see _git_log_cmd), in parallel.
 
         Args:
             repo_path: Path to git repository
@@ -314,11 +399,17 @@ class Scanner:
         """Run git log for keyword and extract secrets.
 
         This method is called in parallel for each keyword. It:
-        1. Runs git log -G (see _git_log_cmd) to find the commits adding or removing a line that contains keyword
+        1. Runs git log -G (see _git_log_cmd) to find the commits adding or
+           removing a line that contains keyword
         2. Parses output to extract file paths, commits, and content
         3. Uses regex patterns to extract key-value pairs
         4. Stores results in thread-safe shared index
+
+        An empty keyword is skipped: it would match every line.
         """
+        if not keyword:
+            return
+
         try:
             # Build git command
             git_cmd = self._git_log_cmd(keyword, branch)
@@ -330,7 +421,7 @@ class Scanner:
             # raised UnicodeDecodeError on the first non-UTF-8 byte, and the
             # except below then dropped the rest of the output. "replace"
             # turns such bytes into U+FFFD, as Go's json.Marshal does.
-            # LC_ALL=C: see _git_log_env.
+            # LC_ALL=C where it loses no match: see _git_log_env.
             with subprocess.Popen(
                 git_cmd,
                 cwd=repo_path,
@@ -338,7 +429,7 @@ class Scanner:
                 stderr=subprocess.DEVNULL,
                 encoding="utf-8",
                 errors="replace",
-                env=_git_log_env(),
+                env=_git_log_env(keyword, self.config.settings.case_sensitive),
             ) as process:
                 current_file = None
                 current_commit = None
@@ -355,12 +446,16 @@ class Scanner:
                             current_commit = parts[1]
                             current_author = parts[2]
                             current_date = parts[3]
+                        # A new commit: the file of the previous one no longer
+                        # applies, whatever its first diff header looks like.
+                        current_file = None
 
                     # Parse file path
                     elif line.startswith("diff --git"):
-                        match = re.search(r' b/(.+)$', line)
-                        if match:
-                            current_file = match.group(1)
+                        # None when the header holds no readable path: the
+                        # "+" lines that follow belong to no known file, not
+                        # to the previous one.
+                        current_file = _parse_diff_path(line)
 
                     # Parse content lines
                     elif line.startswith("+") and not line.startswith("+++"):
@@ -500,7 +595,12 @@ class Scanner:
             branch: Git branch to search
             file: Open file handle to write JSONL entries
             seen: Set to track already-written entries for deduplication
+
+        An empty keyword is skipped: it would match every line.
         """
+        if not keyword:
+            return
+
         try:
             git_cmd = self._git_log_cmd(keyword, branch)
 
@@ -508,7 +608,7 @@ class Scanner:
             # fill up and block git. The with block closes the pipes and reaps
             # the process, also when parsing raises. Non-UTF-8 bytes become
             # U+FFFD instead of stopping the scan (see _search_keyword).
-            # LC_ALL=C: see _git_log_env.
+            # LC_ALL=C where it loses no match: see _git_log_env.
             with subprocess.Popen(
                 git_cmd,
                 cwd=repo_path,
@@ -516,7 +616,7 @@ class Scanner:
                 stderr=subprocess.DEVNULL,
                 encoding="utf-8",
                 errors="replace",
-                env=_git_log_env(),
+                env=_git_log_env(keyword, self.config.settings.case_sensitive),
             ) as process:
                 current_file = None
                 current_commit = None
@@ -532,11 +632,12 @@ class Scanner:
                             current_commit = parts[1]
                             current_author = parts[2]
                             current_date = parts[3]
+                        # A new commit: forget the previous commit's file
+                        # (see _search_keyword).
+                        current_file = None
 
                     elif line.startswith("diff --git"):
-                        match = re.search(r' b/(.+)$', line)
-                        if match:
-                            current_file = match.group(1)
+                        current_file = _parse_diff_path(line)
 
                     elif line.startswith("+") and not line.startswith("+++"):
                         if current_file and self._keyword_in_line(keyword, line):
