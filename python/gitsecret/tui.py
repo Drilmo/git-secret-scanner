@@ -164,6 +164,27 @@ def load_scan_file(path: str) -> LoadSecretsResult:
     return Cleaner.load_secrets_from_json(path)
 
 
+def clean_options(loaded: LoadSecretsResult, tool: str, dry_run: bool) -> CleanOptions:
+    """Options of the clean the Clean menu runs on the secrets loaded from a
+    scan file (load_scan_file), like the Go startClean: the source detected
+    in the file, its files as the only current files to rewrite, the tool
+    chosen ("auto", "filter-repo", "bfg" or "filter-branch").
+
+    The menu runs a real clean (dry_run False) only after the user typed
+    "yes" to a confirmation that says history is rewritten: force is then
+    set (see CleanOptions.force; git-filter-repo refuses any repository that
+    is not a fresh clone without it). A dry run is not forced and changes
+    nothing. The backup branch is kept (no_backup False).
+    """
+    return CleanOptions(
+        tool=tool,
+        source=loaded.source,
+        file_paths={fp: True for fp in loaded.file_paths},
+        dry_run=dry_run,
+        force=not dry_run,
+    )
+
+
 def _show_menu() -> int:
     """Show main menu and return user's choice."""
     _clear_screen()
@@ -395,6 +416,7 @@ def _clean_workflow() -> None:
     print(title("Clean History"))
     print()
 
+    cleaning = False  # a history rewrite is running: Ctrl-C may leave it half done
     try:
         # Get clean parameters
         scan_file = prompt("Scan results file", default="secrets.json")
@@ -457,8 +479,20 @@ def _clean_workflow() -> None:
 
         if not dry_run:
             print()
-            print(warning("IMPORTANT: This will rewrite git history!"))
-            print(warning("All commits containing secrets will be modified."))
+            if loaded.source == "current":
+                print(warning("IMPORTANT: This will replace the secrets in the current files the scan listed."))
+                print(warning("Git history is not changed."))
+            else:
+                print(warning("IMPORTANT: This will rewrite git history!"))
+                print(warning("Every commit containing one of these secrets is rewritten, on every branch and tag."))
+                if loaded.source == "history":
+                    print(warning("Uncommitted changes to tracked files are not allowed: commit them first."))
+                else:
+                    print(warning("Uncommitted changes are only allowed in the files the scan listed: commit the others first."))
+                print(warning("The clean stops, and changes nothing, if the repository has stash entries,"))
+                print(warning("other worktrees, or a rebase, merge, cherry-pick, revert or bisect in progress."))
+                print(warning("You will then have to force push (git push --force --all, git push --force --tags),"))
+                print(warning("and every collaborator will have to clone the repository again."))
             print()
             confirm = input("Type 'yes' to confirm: ").strip().lower()
             if confirm != "yes":
@@ -470,16 +504,14 @@ def _clean_workflow() -> None:
         print(muted("Starting clean operation..."))
         print()
 
-        # Run clean on the secrets loaded above
+        # Run clean on the secrets loaded above, with the options the tests
+        # use too (clean_options).
         cleaner = Cleaner()
-        options = CleanOptions(
-            tool=tool,
-            dry_run=dry_run,
-            source=loaded.source,
-            file_paths={fp: True for fp in loaded.file_paths},
-        )
+        options = clean_options(loaded, tool, dry_run)
 
+        cleaning = not dry_run and loaded.source != "current"  # the rewrite of history
         clean_result = cleaner.clean(repo_path, loaded.secrets, options)
+        cleaning = False
 
         # Display results
         print()
@@ -496,6 +528,10 @@ def _clean_workflow() -> None:
 
         if clean_result.backup_branch:
             print(f"Backup branch:     {clean_result.backup_branch}")
+            if clean_result.source != "current":
+                # The branch is rewritten with every other ref, and the old
+                # commits are then deleted: it brings nothing back.
+                print(muted("                   Not a restore point: history was rewritten, and this branch too."))
 
         if clean_result.preview_secrets and dry_run:
             print()
@@ -509,7 +545,10 @@ def _clean_workflow() -> None:
             print("1. Review the changes: git log, git diff, etc.")
             print("2. Test thoroughly in a test environment")
             print("3. Force push to remove secrets from remote (if needed):")
-            print("   git push --force-with-lease")
+            print("   git push --force --all")
+            print("   git push --force --tags")
+            if clean_result.tool == "filter-repo":
+                print("   git-filter-repo removes the 'origin' remote: add it back first (git remote add origin <url>).")
             print("4. Notify team about the rewritten history")
 
         if clean_result.message:
@@ -522,6 +561,13 @@ def _clean_workflow() -> None:
     except KeyboardInterrupt:
         print()
         print(warning("Clean cancelled."))
+        if cleaning:
+            # clean() returns no result when it is interrupted: tell what
+            # the user cannot see.
+            print(warning("History may already have been rewritten, and the old commits deleted."))
+            print(warning("Check git status and git log --all before running Clean again."))
+            print(warning("The backup-before-clean-* branch, if it was created, is rewritten with the"))
+            print(warning("others: it is no restore point once the rewrite ran."))
         input("Press Enter to continue...")
     except Exception as e:
         print(error(f"Clean failed: {e}"))

@@ -2,6 +2,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -962,48 +963,47 @@ class Scanner:
         )
 
     def scan_both_stream(self, repo_path: str, output_path: str, opts: ScanOptions) -> None:
-        """Stream both history and current to JSONL.
+        """Stream the working tree, then history, to one JSONL file.
+
+        The working-tree lines (scan_current_stream, commit "HEAD") come
+        first, as in the Go ScanBothStream, then the history lines
+        (scan_stream). Each pass is deduplicated on its own (file|key|value).
+        A value that is in the working tree and in history therefore gets a
+        "HEAD" line and a line with the commit that added it:
+        load_secrets_from_jsonl gives "both", and the clean rewrites history
+        too. With one set over both passes, as in Go, a .env committed once
+        and never changed gave only "HEAD" lines, loaded as "current", and
+        its clean left every commit as it was.
+
+        output_path is opened (emptied) first: a file that cannot be written
+        fails before the scan, and an older output in the repository is not
+        read by the working-tree pass. Each pass writes to a file of its own
+        in a temp directory outside the repository, removed at the end: next
+        to output_path, often inside the repository, the working-tree pass
+        would read it.
 
         Args:
             repo_path: Path to git repository
             output_path: Output JSONL file path
             opts: Scan options
         """
-        seen: Set[str] = set()
+        seen_current: Set[str] = set()
+        seen_history: Set[str] = set()
 
-        with open(output_path, 'w') as f:
-            # First stream history
-            temp_file = output_path + ".tmp"
-            self.scan_stream(repo_path, temp_file, opts)
+        with open(output_path, 'w') as f, tempfile.TemporaryDirectory(prefix="gitsecret-scan-") as tmp:
+            current_part = os.path.join(tmp, "current.jsonl")
+            history_part = os.path.join(tmp, "history.jsonl")
+            self.scan_current_stream(repo_path, current_part)
+            self.scan_stream(repo_path, history_part, opts)
 
-            with open(temp_file, 'r') as tmp:
-                for line in tmp:
-                    entry = json.loads(line)
-                    dedup = f"{entry['file']}|{entry['key']}|{entry['value']}"
-                    if dedup not in seen:
-                        seen.add(dedup)
-                        f.write(line)
-
-            try:
-                os.remove(temp_file)
-            except Exception:
-                pass
-
-            # Then stream current
-            self.scan_current_stream(repo_path, temp_file)
-
-            with open(temp_file, 'r') as tmp:
-                for line in tmp:
-                    entry = json.loads(line)
-                    dedup = f"{entry['file']}|{entry['key']}|{entry['value']}"
-                    if dedup not in seen:
-                        seen.add(dedup)
-                        f.write(line)
-
-            try:
-                os.remove(temp_file)
-            except Exception:
-                pass
+            for part, seen in ((current_part, seen_current), (history_part, seen_history)):
+                with open(part, 'r') as lines:
+                    for line in lines:
+                        entry = json.loads(line)
+                        dedup = f"{entry['file']}|{entry['key']}|{entry['value']}"
+                        if dedup not in seen:
+                            seen.add(dedup)
+                            f.write(line)
 
     @staticmethod
     def get_all_values(scan_result: ScanResult) -> List[str]:
