@@ -141,8 +141,8 @@ func TestLooksLikeCode(t *testing.T) {
 
 		// These contain keywords but are real secrets (should NOT be ignored)
 		{"mysecretpassword", false, "contains 'secret' but is a real password"},
-		// These are ignored due to ignoredValues patterns
-		{"api.example.com", true, "contains 'example' - ignored by ignoredValues"},
+		// ignoredValues entries like "example" only drop the whole value, not a substring
+		{"api.example.com", false, "contains 'example' but is not a placeholder by itself"},
 	}
 
 	for _, tc := range testCases {
@@ -167,7 +167,7 @@ func TestLooksLikeCode(t *testing.T) {
 func TestExtractionPatterns(t *testing.T) {
 	cfg := DefaultConfig()
 	patterns := cfg.GetCompiledPatterns()
-	
+
 	testCases := []struct {
 		line          string
 		expectMatch   bool
@@ -185,7 +185,7 @@ func TestExtractionPatterns(t *testing.T) {
 		{"ibp/ate/oidc$oidc.client_secret=e8d7c6b5-a4f3-42e1-9b8a-1c2d3e4f5a6b", true, "ibp/ate/oidc$oidc.client_secret", "e8d7c6b5-a4f3-42e1-9b8a-1c2d3e4f5a6b"},
 		{"ibp/common/providerConfigApp$BCOM.AccessToken.clientSecret=7f8e9d0c-b1a2-43f4-85c6-2d3e4f5a6b7c", true, "ibp/common/providerConfigApp$BCOM.AccessToken.clientSecret", "7f8e9d0c-b1a2-43f4-85c6-2d3e4f5a6b7c"},
 	}
-	
+
 	for _, tc := range testCases {
 		t.Run(tc.line, func(t *testing.T) {
 			found := false
@@ -195,7 +195,7 @@ func TestExtractionPatterns(t *testing.T) {
 					key := match[1]
 					value := match[p.ValueGroup]
 					found = true
-					
+
 					if tc.expectMatch {
 						if key != tc.expectedKey {
 							t.Errorf("Expected key '%s', got '%s'", tc.expectedKey, key)
@@ -208,7 +208,7 @@ func TestExtractionPatterns(t *testing.T) {
 					break
 				}
 			}
-			
+
 			if tc.expectMatch && !found {
 				t.Errorf("Expected match for '%s' but none found", tc.line)
 			}

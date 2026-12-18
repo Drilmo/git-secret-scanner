@@ -2,6 +2,7 @@
   "$schema": "./patterns.schema.json",
   "_comment": "Fichier de configuration des patterns de recherche de secrets",
   "_usage": "Copiez ce fichier vers 'patterns.json' et personnalisez-le",
+  "_comment_ignoredValues": "ignoredValues (première règle qui s'applique, dans cet ordre) : 1) une entrée contenant $ { } % < > [ ] * est cherchée n'importe où dans la valeur ; 2) une entrée faite d'un seul caractère répété (xxx, ----, ____) écarte les valeurs composées uniquement de ce caractère et au moins aussi longues qu'elle ; 3) une entrée finissant par _ (YOUR_) est comparée au début de la valeur ; 4) toute autre entrée (example, TODO) doit être la valeur entière, espaces et guillemets autour retirés ; la casse suit settings.caseSensitive.",
 
   "extractionPatterns": [
     {

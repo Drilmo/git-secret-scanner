@@ -138,14 +138,17 @@ func DefaultConfig() *Config {
 			"undefined",
 			"none",
 			"N/A",
-			// Template placeholders (prefix match via contains)
+			// Template markers: entries containing ${}%<>[]* match anywhere in the value
 			"${",
 			"{{",
 			"%s",
 			"<value>",
 			"<your_",
 			"[your_",
-			// Common placeholders (prefix match via contains)
+			// Common placeholders: your_/YOUR_ match at the start of the value;
+			// xxx/XXX/----/____ match a value made only of that character;
+			// "***" contains "*", so it matches anywhere; the other words
+			// must be the whole value
 			"PLACEHOLDER",
 			"your_",
 			"YOUR_",
@@ -158,6 +161,7 @@ func DefaultConfig() *Config {
 			"----",
 			"____",
 			// Removed/changed markers
+			"***REMOVED***",
 			"REMOVED",
 			"REDACTED",
 			"HIDDEN",
@@ -312,7 +316,8 @@ func matchPattern(pattern, filePath string) bool {
 	return filePath == pattern
 }
 
-// ShouldIgnoreValue checks if a value should be ignored
+// ShouldIgnoreValue checks if a value should be ignored.
+// IgnoredValues entries are matched as described in matchesIgnoredValue.
 func (c *Config) ShouldIgnoreValue(value string) bool {
 	if len(value) < c.Settings.MinSecretLength || len(value) > c.Settings.MaxSecretLength {
 		return true
@@ -340,17 +345,72 @@ func (c *Config) ShouldIgnoreValue(value string) bool {
 		}
 	}
 
-	for _, ignored := range c.IgnoredValues {
-		ignoredLower := ignored
-		if !c.Settings.CaseSensitive {
-			ignoredLower = toLower(ignored)
-		}
-		if contains(valueLower, ignoredLower) {
-			return true
-		}
+	if c.matchesIgnoredValue(value) {
+		return true
 	}
 
 	return false
+}
+
+// templateMarkerChars: an IgnoredValues entry containing one of these characters
+// is a template marker (${, {{, %s, <value>, <your_, [your_, ***) and is matched anywhere.
+const templateMarkerChars = "${}%<>[]*"
+
+// matchesIgnoredValue: value is trimmed of spaces and quotes, and both sides are
+// lowercased unless Settings.CaseSensitive. For each entry, the first rule that applies:
+//  1. entry contains a templateMarkerChars char: substring match;
+//  2. entry is one character repeated (xxx, ----, ____): value made only of that
+//     character and at least as long as the entry;
+//  3. entry ends with "_" (your_, YOUR_): prefix match;
+//  4. otherwise (example, default, changeme, TODO, N/A...): whole-value equality.
+func (c *Config) matchesIgnoredValue(value string) bool {
+	v := strings.Trim(value, " \t\r\n\"'")
+	if !c.Settings.CaseSensitive {
+		v = strings.ToLower(v)
+	}
+	for _, entry := range c.IgnoredValues {
+		e := entry
+		if !c.Settings.CaseSensitive {
+			e = strings.ToLower(e)
+		}
+		if e == "" {
+			continue
+		}
+		switch {
+		case strings.ContainsAny(e, templateMarkerChars):
+			if strings.Contains(v, e) {
+				return true
+			}
+		case isRepeatedChar(e):
+			er := []rune(e)
+			if len([]rune(v)) >= len(er) && strings.Trim(v, string(er[0])) == "" {
+				return true
+			}
+		case strings.HasSuffix(e, "_"):
+			if strings.HasPrefix(v, e) {
+				return true
+			}
+		default:
+			if v == e {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isRepeatedChar reports whether s is non-empty and made of a single repeated rune.
+func isRepeatedChar(s string) bool {
+	rs := []rune(s)
+	if len(rs) == 0 {
+		return false
+	}
+	for _, r := range rs[1:] {
+		if r != rs[0] {
+			return false
+		}
+	}
+	return true
 }
 
 // looksLikeCode checks if a value appears to be code rather than a secret
@@ -413,15 +473,6 @@ func toLower(s string) string {
 		result[i] = c
 	}
 	return string(result)
-}
-
-func contains(s, substr string) bool {
-	for i := 0; i <= len(s)-len(substr); i++ {
-		if s[i:i+len(substr)] == substr {
-			return true
-		}
-	}
-	return false
 }
 
 // Save saves configuration to file

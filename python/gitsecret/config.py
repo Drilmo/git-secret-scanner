@@ -85,13 +85,42 @@ class Config:
             if value_lower == kw:
                 return True
 
-        for ignored in self.ignored_values:
-            ignored_lower = ignored
-            if not self.settings.case_sensitive:
-                ignored_lower = ignored.lower()
-            if ignored_lower in value_lower:
-                return True
+        if self._matches_ignored_value(value):
+            return True
 
+        return False
+
+    def _matches_ignored_value(self, value: str) -> bool:
+        """Checks value against ignored_values.
+
+        The value is trimmed of spaces and quotes, and both sides are
+        lowercased unless settings.case_sensitive. For each entry, the first
+        rule that applies:
+          1. entry contains a _TEMPLATE_MARKER_CHARS char: substring match;
+          2. entry is one character repeated (xxx, ----, ____): value made only
+             of that character and at least as long as the entry;
+          3. entry ends with "_" (your_, YOUR_): prefix match;
+          4. otherwise (example, default, changeme, TODO, N/A...): whole-value
+             equality.
+        """
+        v = value.strip(" \t\r\n\"'")
+        if not self.settings.case_sensitive:
+            v = v.lower()
+        for entry in self.ignored_values:
+            e = entry if self.settings.case_sensitive else entry.lower()
+            if not e:
+                continue
+            if any(ch in e for ch in _TEMPLATE_MARKER_CHARS):
+                if e in v:
+                    return True
+            elif len(set(e)) == 1:
+                if len(v) >= len(e) and set(v) == {e[0]}:
+                    return True
+            elif e.endswith("_"):
+                if v.startswith(e):
+                    return True
+            elif v == e:
+                return True
         return False
 
     def get_compiled_patterns(self) -> List[CompiledPattern]:
@@ -174,6 +203,11 @@ def _match_pattern(pattern: str, file_path: str) -> bool:
 
     # Exact match
     return file_path == pattern
+
+
+# An ignored_values entry containing one of these characters is a template
+# marker (${, {{, %s, <value>, <your_, [your_, ***) and is matched anywhere.
+_TEMPLATE_MARKER_CHARS = "${}%<>[]*"
 
 
 def _looks_like_code(value: str) -> bool:
@@ -311,14 +345,17 @@ def default_config() -> Config:
             "undefined",
             "none",
             "N/A",
-            # Template placeholders (prefix match via contains)
+            # Template markers: entries containing ${}%<>[]* match anywhere in the value
             "${",
             "{{",
             "%s",
             "<value>",
             "<your_",
             "[your_",
-            # Common placeholders (prefix match via contains)
+            # Common placeholders: your_/YOUR_ match at the start of the value;
+            # xxx/XXX/----/____ match a value made only of that character;
+            # "***" contains "*", so it matches anywhere; the other words
+            # must be the whole value
             "PLACEHOLDER",
             "your_",
             "YOUR_",
@@ -331,6 +368,7 @@ def default_config() -> Config:
             "----",
             "____",
             # Removed/changed markers
+            "***REMOVED***",
             "REMOVED",
             "REDACTED",
             "HIDDEN",
