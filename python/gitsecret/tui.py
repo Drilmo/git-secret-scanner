@@ -12,11 +12,12 @@ from pathlib import Path
 from typing import Optional, List, Dict, Any
 
 from .config import Config, load, load_auto, default_config
-from .scanner import Scanner, ScanOptions
+from .scanner import Scanner, ScanOptions, ScanResult
 from .analyzer import Analyzer, AnalyzeOptions
 from .cleaner import (
     Cleaner,
     CleanOptions,
+    LoadSecretsResult,
     has_filter_repo,
     has_bfg,
     get_available_tools,
@@ -84,6 +85,85 @@ def _clear_screen() -> None:
     os.system("clear" if os.name == "posix" else "cls")
 
 
+def output_path_for_mode(path: str, scan_mode: str) -> str:
+    """Path of the scan output, like the Go startScan: a stream scan writes
+    JSONL (.jsonl), a full or fast scan JSON (.json). Analyze and Clean
+    pick their reader from that extension."""
+    if scan_mode == "stream":
+        if path.endswith(".jsonl"):
+            return path
+        if path.endswith(".json"):
+            return path[: -len(".json")] + ".jsonl"
+        return path + ".jsonl"
+    if path.endswith(".json"):
+        return path
+    if path.endswith(".jsonl"):
+        return path[: -len(".jsonl")] + ".json"
+    return path + ".json"
+
+
+def save_scan_result(result: ScanResult, path: str) -> None:
+    """Write a full scan result to path, like the Go saveResultToFile: the
+    bare ScanResult.to_dict() object, indented by two spaces, in UTF-8.
+
+    Non-ASCII characters are escaped (json.dumps ensure_ascii, as in the
+    JSONL lines the scanner writes): a file name that is not valid UTF-8
+    then cannot make the write fail. The JSON is built before the file is
+    opened. Raises OSError when the file cannot be written.
+    """
+    text = json.dumps(result.to_dict(), indent=2)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+
+
+def run_scan(
+    scanner: Scanner,
+    repo_path: str,
+    scan_mode: str,
+    source: str,
+    output_file: str,
+    options: ScanOptions,
+) -> Optional[ScanResult]:
+    """Run the scan chosen in the Scan menu and write output_file, like the
+    Go startScan.
+
+    scan_mode is "full", "stream" or "fast"; source is "both", "current"
+    or "history". In stream mode the scanner writes the JSONL itself and
+    None is returned. In full and fast modes the ScanResult is written as
+    JSON (save_scan_result) and returned. output_file is used as given
+    (see output_path_for_mode). Raises OSError when it cannot be written.
+    """
+    if scan_mode == "stream":
+        if source == "current":
+            scanner.scan_current_stream(repo_path, output_file)
+        elif source == "history":
+            scanner.scan_stream(repo_path, output_file, options)
+        else:
+            scanner.scan_both_stream(repo_path, output_file, options)
+        return None
+
+    if source == "current":
+        result = scanner.scan_current(repo_path)
+    elif source == "history":
+        result = scanner.scan(repo_path, options)
+    else:
+        result = scanner.scan_both(repo_path, options)
+    save_scan_result(result, output_file)
+    return result
+
+
+def load_scan_file(path: str) -> LoadSecretsResult:
+    """Read the secrets to clean from a scan file, like the Go TUI: a
+    .jsonl file is a stream scan, any other file a full scan JSON.
+
+    Raises ValueError when the file is not understood (see
+    Cleaner.load_secrets_from_json and load_secrets_from_jsonl).
+    """
+    if path.endswith(".jsonl"):
+        return Cleaner.load_secrets_from_jsonl(path)
+    return Cleaner.load_secrets_from_json(path)
+
+
 def _show_menu() -> int:
     """Show main menu and return user's choice."""
     _clear_screen()
@@ -146,6 +226,9 @@ def _scan_workflow() -> None:
         # Determine default output file based on scan mode
         default_output = "secrets.jsonl" if scan_mode == "stream" else "secrets.json"
         output_file = prompt("Output file", default=default_output)
+        # Like the Go TUI: the extension follows the mode, so that Analyze
+        # and Clean, which pick their reader from it, read the file back.
+        output_file = output_path_for_mode(output_file, scan_mode)
 
         config_path = prompt("Config file path (or empty for defaults)", default="")
 
@@ -175,26 +258,17 @@ def _scan_workflow() -> None:
             on_progress=on_progress,
         )
 
-        # Perform the appropriate scan
-        result = None
-        if source == "both":
-            if scan_mode == "stream":
-                scanner.scan_both_stream(repo_path, output_file, options)
-            else:
-                result = scanner.scan_both(repo_path, options)
-        elif source == "current":
-            if scan_mode == "stream":
-                scanner.scan_current_stream(repo_path, output_file)
-            else:
-                result = scanner.scan_current(repo_path)
-        else:  # history
-            if scan_mode == "stream":
-                scanner.scan_stream(repo_path, output_file, options)
-            else:
-                result = scanner.scan(repo_path, options)
+        # Run the scan and write its output file
+        try:
+            result = run_scan(scanner, repo_path, scan_mode, source, output_file, options)
+        except OSError as e:
+            print()
+            print(error(f"Could not write the scan results to {output_file}: {e}"))
+            input("Press Enter to continue...")
+            return
 
         # For non-stream modes, we have a result object
-        if result:
+        if result is not None:
             print()
             print(success_box("Scan Complete!"))
             print()
@@ -331,6 +405,24 @@ def _clean_workflow() -> None:
             input("Press Enter to continue...")
             return
 
+        # Read the scan file before anything else: a file that is not
+        # understood must stop the clean here, not end in "No secrets to
+        # clean" shown as a success.
+        try:
+            loaded = load_scan_file(scan_file)
+        except ValueError as e:
+            print(error(f"Cannot clean: {e}"))
+            input("Press Enter to continue...")
+            return
+
+        if not loaded.secrets:
+            print(warning(f"No secret to clean: {scan_file} lists none."))
+            input("Press Enter to continue...")
+            return
+
+        print(muted(f"{len(loaded.secrets)} secret(s) to clean (source: {loaded.source})"))
+        print()
+
         repo_path = prompt("Repository path", default=".")
 
         # Validate repo path
@@ -378,25 +470,16 @@ def _clean_workflow() -> None:
         print(muted("Starting clean operation..."))
         print()
 
-        # Load secrets
+        # Run clean on the secrets loaded above
         cleaner = Cleaner()
-
-        if scan_file.endswith(".jsonl"):
-            result = cleaner.load_secrets_from_jsonl(scan_file)
-        else:
-            result = cleaner.load_secrets_from_json(scan_file)
-
-        secrets = result.secrets
-
-        # Run clean
         options = CleanOptions(
             tool=tool,
             dry_run=dry_run,
-            source=result.source,
-            file_paths={fp: True for fp in result.file_paths},
+            source=loaded.source,
+            file_paths={fp: True for fp in loaded.file_paths},
         )
 
-        clean_result = cleaner.clean(repo_path, secrets, options)
+        clean_result = cleaner.clean(repo_path, loaded.secrets, options)
 
         # Display results
         print()

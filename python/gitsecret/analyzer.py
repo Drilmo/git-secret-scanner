@@ -1,7 +1,7 @@
 import json
 import csv
 from dataclasses import dataclass, field
-from typing import List, Dict, Any, Optional, Callable
+from typing import List, Dict, Any, Optional, Callable, Tuple
 from datetime import datetime
 from pathlib import Path
 
@@ -84,19 +84,47 @@ class AnalyzeOptions:
 
 class Analyzer:
     def analyze_json(self, input_path: str, opts: AnalyzeOptions) -> Analysis:
-        """Read JSON scan result, build stats and secrets"""
-        with open(input_path, 'r') as f:
-            data = json.load(f)
+        """Read a full scan JSON file, build stats and secrets.
+
+        The scan writes ScanResult.to_dict(), the format of the Go
+        saveResultToFile; it is read like the Go AnalyzeJSON
+        (_analyze_scan_result). The older flat format, {"results": [...]}
+        or a bare list of entries with file, key, value, type, author and
+        date, is still read; no writer of this project produced it.
+
+        Raises ValueError when the file is empty or in neither format: it
+        used to give 0 entries and 0 secrets without a word.
+        """
+        with open(input_path, 'r', encoding='utf-8') as f:
+            text = f.read()
+        if not text.strip():
+            raise ValueError(f"{input_path} was not understood: it is empty")
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as e:
+            raise ValueError(
+                f"{input_path} was not understood: it is not JSON ({e})"
+            ) from e
+
+        if isinstance(data, dict) and isinstance(data.get('secrets'), list):
+            return self._analyze_scan_result(data)
+
+        if isinstance(data, dict) and isinstance(data.get('results'), list):
+            results = data['results']
+        elif isinstance(data, list):
+            results = data
+        else:
+            raise ValueError(
+                f"{input_path} was not understood: it is not a scan result "
+                '(no "secrets" list, nor the older "results" list)'
+            )
 
         index: Dict[str, Dict[str, Any]] = {}
         total_entries = 0
 
-        if isinstance(data, dict) and 'results' in data:
-            results = data['results']
-        else:
-            results = data if isinstance(data, list) else []
-
         for entry in results:
+            if not isinstance(entry, dict):
+                continue
             total_entries += 1
             file = entry.get('file', '')
             key = entry.get('key', '')
@@ -135,6 +163,84 @@ class Analyzer:
 
         stats = self._build_stats(index, total_entries)
         return self._build_analysis(index, stats)
+
+    def _analyze_scan_result(self, data: Dict[str, Any]) -> Analysis:
+        """Analysis of a ScanResult.to_dict() object, like the Go AnalyzeJSON.
+
+        One Secret per scan secret, one ValueEntry per history value, whose
+        occurrences are its commits. Entries and unique secrets are the
+        scan's own totalValues and secretsFound (counted when a key is
+        missing); unique values is the number of history values. Files and
+        types count once per secret, authors once per secret they appear in.
+        A secret is first seen at its earliest value and last seen at its
+        latest one. Secrets are sorted by change count, most changed first.
+        """
+        author_counts: Dict[str, int] = {}
+        file_counts: Dict[str, int] = {}
+        type_counts: Dict[str, int] = {}
+        secrets: List[Secret] = []
+        unique_values = 0
+
+        for s in data['secrets']:
+            if not isinstance(s, dict):
+                continue
+            file = s.get('file', '')
+            type_ = s.get('type', '')
+            authors = list(s.get('authors') or [])
+
+            file_counts[file] = file_counts.get(file, 0) + 1
+            type_counts[type_] = type_counts.get(type_, 0) + 1
+            for author in authors:
+                author_counts[author] = author_counts.get(author, 0) + 1
+
+            history: List[ValueEntry] = []
+            first_seen = ''
+            last_seen = ''
+            for h in s.get('history') or []:
+                if not isinstance(h, dict):
+                    continue
+                value = h.get('value', '')
+                value_entry = ValueEntry(
+                    value=value,
+                    masked_value=h.get('maskedValue') or mask_secret(value),
+                    occurrences=len(h.get('commits') or []),
+                    authors=list(h.get('authors') or []),
+                    first_seen=h.get('firstSeen', ''),
+                    last_seen=h.get('lastSeen', ''),
+                )
+                history.append(value_entry)
+                if not first_seen or _compare_dates(value_entry.first_seen, first_seen) < 0:
+                    first_seen = value_entry.first_seen
+                if not last_seen or _compare_dates(value_entry.last_seen, last_seen) > 0:
+                    last_seen = value_entry.last_seen
+
+            unique_values += len(history)
+
+            secrets.append(Secret(
+                file=file,
+                key=s.get('key', ''),
+                type=type_,
+                change_count=s.get('changeCount', len(history)),
+                total_occurrences=s.get(
+                    'totalOccurrences', sum(v.occurrences for v in history)
+                ),
+                authors=authors,
+                first_seen=first_seen,
+                last_seen=last_seen,
+                history=history,
+            ))
+
+        secrets.sort(key=lambda x: x.change_count, reverse=True)
+
+        stats = Stats(
+            total_entries=data.get('totalValues', unique_values),
+            unique_secrets=data.get('secretsFound', len(secrets)),
+            unique_values=unique_values,
+            top_authors=[AuthorStat(a, c) for a, c in _by_count(author_counts)[:10]],
+            top_files=[FileStat(f, c) for f, c in _by_count(file_counts)[:10]],
+            type_breakdown=[TypeStat(t, c) for t, c in _by_count(type_counts)],
+        )
+        return Analysis(stats=stats, secrets=secrets)
 
     def analyze_jsonl(self, input_path: str, opts: AnalyzeOptions) -> Analysis:
         """Read JSONL line by line with progress callback"""
@@ -295,6 +401,11 @@ def mask_secret(value: str) -> str:
     if len(value) <= 4:
         return '****'
     return value[:2] + '*' * (len(value) - 4) + value[-2:]
+
+
+def _by_count(counts: Dict[str, int]) -> List[Tuple[str, int]]:
+    """Items of counts, highest count first; ties keep their first-seen order."""
+    return sorted(counts.items(), key=lambda kv: kv[1], reverse=True)
 
 
 def _compare_dates(a: str, b: str) -> int:
