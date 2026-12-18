@@ -28,14 +28,14 @@ Go 1.23 single-binary CLI tool with an interactive TUI for scanning, analyzing, 
   - `views.go` — Per-view render functions and input handlers.
   - `forms.go` — Huh form definitions for scan/analyze/clean workflows.
   - `styles.go` — Lipgloss color constants and style definitions.
-- **`internal/scanner/`** — Scans git history using `git log -S` (pickaxe). Supports Full (aggregated JSON), Stream (JSONL for large repos), and Fast modes. Executes git commands via `os/exec`.
+- **`internal/scanner/`** — Scans git history using `git log -G` (case-insensitive by default; finds value changes, not only added or removed keywords). Supports Full (aggregated JSON), Stream (JSONL for large repos), and Fast modes. Executes git commands via `os/exec`.
 - **`internal/analyzer/`** — Processes scan results (JSON/JSONL), computes statistics (top authors, top files, type breakdown), exports CSV.
 - **`internal/cleaner/`** — Rewrites git history to replace secrets with `***REMOVED***`. Supports three backends: git-filter-repo (recommended), BFG, and git-filter-branch.
 - **`internal/config/`** — Loads and merges pattern configuration from multiple sources (local file → project config → home config → built-in defaults). Defines extraction regex patterns, keyword groups, ignored values/files, and settings.
 
 ### Key Data Flow
 
-1. **Scan**: User configures scan via TUI form → `scanner` runs `git log -S` per keyword → extracts key-value pairs using configurable regex patterns → outputs JSON or JSONL.
+1. **Scan**: User configures scan via TUI form → `scanner` runs `git log -G` per keyword (case-insensitive unless `caseSensitive`) → extracts key-value pairs using configurable regex patterns → outputs JSON or JSONL.
 2. **Analyze**: Reads scan output file → aggregates statistics → displays in TUI or exports CSV.
 3. **Clean**: Reads scan results → uses selected cleaning tool to rewrite git history → replaces secret values in matching files.
 
