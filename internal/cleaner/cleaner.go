@@ -140,67 +140,50 @@ func (c *Cleaner) Clean(repoPath string, secrets []string, opts CleanOptions) (*
 	rewriteHistory := source == "history" || source == "both"
 	cleanFiles := source == "current" || source == "both"
 
-	// A history rewrite resets the tracked files. Before anything is
-	// touched, refuse to run over uncommitted changes, except in the files
-	// that the clean rewrites itself: those are set aside and put back.
-	var dirty []string
-	var originURL string
+	steps, step := 0, 0
 	if rewriteHistory {
-		var err error
-		dirty, err = trackedChanges(repoPath)
-		if err != nil {
-			return &CleanResult{
-				Tool:    tool,
-				Source:  source,
-				Message: fmt.Sprintf("Cannot check the repository for uncommitted changes: %v", err),
-			}, nil
+		steps++
+		if tool != "filter-repo" {
+			steps++
 		}
-		if outside := notInList(dirty, opts.FilePaths); len(outside) > 0 {
-			return &CleanResult{
-				Tool:    tool,
-				Source:  source,
-				Message: uncommittedMessage(outside),
-			}, nil
-		}
-		originURL = originRemoteURL(repoPath)
 	}
-
-	// Create backup unless disabled (only for history cleaning)
-	var backupBranch string
-	if !opts.NoBackup && rewriteHistory {
-		backupBranch = fmt.Sprintf("backup-before-clean-%d", os.Getpid())
-		cmd := exec.Command("git", "branch", backupBranch)
-		cmd.Dir = repoPath
-		cmd.Run()
+	if cleanFiles {
+		steps++
 	}
-
-	steps := 1
-	if rewriteHistory {
-		steps = 2
-		if cleanFiles {
-			steps = 3
+	progress := func(message string) {
+		step++
+		if opts.OnProgress != nil {
+			opts.OnProgress(step, steps, message)
 		}
 	}
 
 	result := &CleanResult{Success: true}
 	var filesModified int
+	bare := false
 
 	// History first: the current files are only changed once it succeeded.
 	if rewriteHistory {
-		if opts.OnProgress != nil {
-			opts.OnProgress(1, steps, fmt.Sprintf("Cleaning git history using %s with %d patterns", tool, len(patterns)))
+		// Before anything is touched, refuse what the rewrite would lose or
+		// get wrong.
+		repo, refused := checkCanRewrite(repoPath, tool, source == "both", opts.FilePaths)
+		if refused != "" {
+			return &CleanResult{Tool: tool, Source: source, Message: refused}, nil
 		}
+		bare = repo.bare
+		// Read now: git-filter-repo removes the origin remote.
+		originURL := originRemoteURL(repoPath)
+
+		progress(fmt.Sprintf("Cleaning git history using %s with %d patterns", tool, len(patterns)))
 		var err error
-		result, err = c.rewriteHistory(repoPath, tool, secrets, patterns, dirty, opts)
+		result, err = c.rewriteHistory(repoPath, tool, secrets, patterns, repo, opts)
 		if err != nil {
 			return nil, err
 		}
 
-		// Run git gc after history rewrite
-		if result.Success {
-			if opts.OnProgress != nil {
-				opts.OnProgress(2, steps, "Running git gc...")
-			}
+		// Drop the old history, which holds the secrets. git-filter-repo
+		// has already done it (reflog expire, then gc --prune=now).
+		if result.Success && tool != "filter-repo" {
+			progress("Running git gc...")
 			cmd := exec.Command("git", "reflog", "expire", "--expire=now", "--all")
 			cmd.Dir = repoPath
 			cmd.Run()
@@ -208,8 +191,6 @@ func (c *Cleaner) Clean(repoPath string, secrets []string, opts CleanOptions) (*
 			cmd = exec.Command("git", "gc", "--prune=now", "--aggressive")
 			cmd.Dir = repoPath
 			cmd.Run()
-		} else if cleanFiles {
-			result.Message += "\nCurrent files were not changed."
 		}
 
 		if originURL != "" && originRemoteURL(repoPath) == "" {
@@ -217,10 +198,10 @@ func (c *Cleaner) Clean(repoPath string, secrets []string, opts CleanOptions) (*
 		}
 	}
 
-	if result.Success && cleanFiles {
-		if opts.OnProgress != nil {
-			opts.OnProgress(steps, steps, "Cleaning current files...")
-		}
+	// A bare repository has no current files: its top folder holds the git
+	// files themselves.
+	if result.Success && cleanFiles && !bare {
+		progress("Cleaning current files...")
 		var err error
 		filesModified, err = c.cleanCurrentFiles(repoPath, secrets, opts.FilePaths)
 		if err != nil {
@@ -242,7 +223,6 @@ func (c *Cleaner) Clean(repoPath string, secrets []string, opts CleanOptions) (*
 	result.SecretsRemoved = len(secrets)
 	result.PatternsUsed = len(patterns)
 	result.FilesModified = filesModified
-	result.BackupBranch = backupBranch
 	result.DryRun = false
 
 	// Update message based on source
@@ -378,40 +358,233 @@ func (c *Cleaner) cleanCurrentFiles(repoPath string, secrets []string, allowedFi
 	return filesModified, nil
 }
 
-// rewriteHistory rewrites every branch and tag with tool. dirty lists the
-// tracked files with uncommitted changes, all of them in the clean's list.
-// Their content is set aside and the tracked files are reset to HEAD, so
-// that the tool sees a clean working tree: git filter-branch refuses any
-// other, and git-filter-repo --force would discard the changes. The content
-// is put back afterwards; when the rewrite fails, the index is put back too,
-// and the repository is as it was.
-func (c *Cleaner) rewriteHistory(repoPath, tool string, secrets, patterns, dirty []string, opts CleanOptions) (*CleanResult, error) {
-	kept, err := setAside(repoPath, dirty)
+// repoState is what checkCanRewrite found out about the repository.
+type repoState struct {
+	bare  bool     // no work tree: only the history is rewritten
+	dirty []string // listed tracked files with uncommitted changes
+}
+
+// checkCanRewrite checks, before anything is touched, that tool can rewrite
+// the history of repoPath without losing work or leaving secrets behind.
+// When it cannot, it returns a message that says why and what to do.
+// keepListed allows uncommitted changes in the listed files (source both:
+// they are set aside, put back, then cleaned).
+func checkCanRewrite(repoPath, tool string, keepListed bool, files map[string]bool) (repoState, string) {
+	var repo repoState
+	cannot := func(err error) (repoState, string) {
+		return repoState{}, fmt.Sprintf("Cannot check the repository: %v", err)
+	}
+
+	isBare, err := gitOutput(repoPath, "rev-parse", "--is-bare-repository")
+	if err != nil {
+		return cannot(err)
+	}
+	repo.bare = isBare == "true"
+
+	if repo.bare {
+		// No work tree, so no work to lose.
+		return repo, detachedHeadRefusal(repoPath, tool)
+	}
+
+	// The stash entries are a reflog: the reflog expiry after the rewrite
+	// would drop them, ours and that of older git-filter-repo versions
+	// (2.38, for one).
+	if _, err := gitOutput(repoPath, "rev-parse", "-q", "--verify", "refs/stash"); err == nil {
+		return repo, refusal("You have stash entries (git stash list), which rewriting history would drop.", nil,
+			"Apply or drop your stash entries first (git stash pop, or git stash drop), then run Clean again.")
+	}
+
+	// The paths of git status and of the scan results are relative to the
+	// top level.
+	where, err := gitOutput(repoPath, "rev-parse", "--show-toplevel", "--show-prefix")
+	if err != nil {
+		return cannot(err)
+	}
+	if top, prefix, _ := strings.Cut(where, "\n"); prefix != "" {
+		return repo, refusal(fmt.Sprintf("The repository path is the subfolder %s of the repository, and the clean works on the whole repository.", prefix), nil,
+			fmt.Sprintf("Set the repository path to the top level, %s, then run Clean again.", top))
+	}
+
+	// What an interrupted clean set aside may be the only copy of some work.
+	dir, err := gitPath(repoPath, setAsideDirName)
+	if err != nil {
+		return cannot(err)
+	}
+	if _, err := os.Lstat(dir); err == nil {
+		return repo, refusal(fmt.Sprintf("An earlier clean was interrupted, and its copy of your uncommitted changes is still in %s.", dir), nil,
+			"Put back what you need (see README.txt there), delete that folder, then run Clean again.")
+	}
+
+	for _, op := range []struct{ file, name, abort string }{
+		{"MERGE_HEAD", "merge", "git merge --abort"},
+		{"CHERRY_PICK_HEAD", "cherry-pick", "git cherry-pick --abort"},
+		{"REVERT_HEAD", "revert", "git revert --abort"},
+		{"sequencer", "cherry-pick or revert", "git cherry-pick --abort, or git revert --abort"},
+		{"rebase-merge", "rebase", "git rebase --abort"},
+		{"rebase-apply", "rebase or git am", "git rebase --abort, or git am --abort"},
+	} {
+		p, err := gitPath(repoPath, op.file)
+		if err != nil {
+			return cannot(err)
+		}
+		if _, err := os.Lstat(p); err == nil {
+			return repo, refusal(fmt.Sprintf("A %s is in progress, and rewriting history would lose it.", op.name), nil,
+				fmt.Sprintf("Finish it, or abort it (%s), then run Clean again.", op.abort))
+		}
+	}
+
+	// After the operations in progress: a stopped rebase also detaches HEAD,
+	// and its message says how to get out of it.
+	if msg := detachedHeadRefusal(repoPath, tool); msg != "" {
+		return repo, msg
+	}
+
+	changed, unmerged, err := trackedChanges(repoPath)
+	if err != nil {
+		return cannot(err)
+	}
+	if len(unmerged) > 0 {
+		return repo, refusal("These files have unresolved conflicts:", unmerged,
+			"Resolve them and commit, or undo what caused them, then run Clean again.")
+	}
+
+	flagged, err := flaggedFiles(repoPath)
+	if err != nil {
+		return cannot(err)
+	}
+	if len(flagged) > 0 {
+		return repo, refusal("These files are marked assume-unchanged or skip-worktree, so git status hides their local changes, which rewriting history could discard:", flagged,
+			"Clear the flags (git update-index --no-assume-unchanged <file>, or --no-skip-worktree <file>; for a sparse checkout, git sparse-checkout disable), commit or undo the changes, then run Clean again.")
+	}
+
+	// Source history does not clean the current files: a listed file put
+	// back as it was would still hold the secrets.
+	var listed map[string]bool
+	if keepListed {
+		listed = files
+	}
+	if outside := notInList(changed, listed); len(outside) > 0 {
+		return repo, refusal("These files have uncommitted changes, which rewriting history would discard:", outside,
+			"Commit or undo these changes (see git status), then run Clean again. Untracked files do not matter.")
+	}
+	repo.dirty = changed
+	return repo, ""
+}
+
+// detachedHeadRefusal refuses a detached HEAD for the tools that leave it
+// behind. git-filter-repo moves a detached HEAD to the new history. The other
+// tools only rewrite the branches and tags: HEAD would stay on the old
+// commits, secrets included.
+func detachedHeadRefusal(repoPath, tool string) string {
+	if tool == "filter-repo" {
+		return ""
+	}
+	if _, err := gitOutput(repoPath, "symbolic-ref", "-q", "HEAD"); err != nil {
+		return refusal("HEAD is detached, and this tool would leave it on the old commits, which hold the secrets.", nil,
+			"Check out a branch first (git switch <branch>), then run Clean again.")
+	}
+	return ""
+}
+
+// refusal is the message of a clean refused before anything was touched:
+// the problem, the files concerned (at most 10), and what to do.
+func refusal(problem string, files []string, todo string) string {
+	const limit = 10
+	var sb strings.Builder
+	sb.WriteString("Nothing was changed. " + problem)
+	for i, f := range files {
+		if i == limit {
+			fmt.Fprintf(&sb, "\n  ... and %d more", len(files)-limit)
+			break
+		}
+		sb.WriteString("\n  " + f)
+	}
+	sb.WriteString("\n" + todo)
+	return sb.String()
+}
+
+// historyTool runs tool on repoPath. It is a variable so that a test can
+// fake a tool that fails after it changed refs.
+var historyTool = func(c *Cleaner, repoPath, tool string, secrets, patterns []string, opts CleanOptions) (*CleanResult, error) {
+	switch tool {
+	case "filter-repo":
+		return c.cleanWithFilterRepo(repoPath, patterns, opts)
+	case "bfg":
+		return c.cleanWithBFG(repoPath, secrets, opts)
+	default:
+		return c.cleanWithFilterBranch(repoPath, patterns, opts)
+	}
+}
+
+// rewriteHistory rewrites every branch and tag with tool, once
+// checkCanRewrite has passed. The uncommitted changes of repo.dirty are set
+// aside and the tracked files reset to HEAD, so that the tool sees a clean
+// work tree: git filter-branch refuses any other, and git-filter-repo
+// --force would discard the changes. They are put back afterwards. When the
+// tool fails without having changed any ref, the index is put back too, and
+// the repository is as it was.
+func (c *Cleaner) rewriteHistory(repoPath, tool string, secrets, patterns []string, repo repoState, opts CleanOptions) (*CleanResult, error) {
+	kept, err := setAside(repoPath, repo.dirty)
 	if err != nil {
 		return &CleanResult{
 			Message: fmt.Sprintf("Cannot set aside the uncommitted changes: %v. Nothing was changed.", err),
 		}, nil
 	}
 
-	var result *CleanResult
-	switch tool {
-	case "filter-repo":
-		result, err = c.cleanWithFilterRepo(repoPath, patterns, opts)
-	case "bfg":
-		result, err = c.cleanWithBFG(repoPath, secrets, opts)
-	default:
-		result, err = c.cleanWithFilterBranch(repoPath, patterns, opts)
+	// Only now, so that a refused clean creates nothing.
+	var backupBranch string
+	if !opts.NoBackup {
+		backupBranch = fmt.Sprintf("backup-before-clean-%d", os.Getpid())
+		runTool(repoPath, nil, "git", "branch", backupBranch)
 	}
+
+	before, errBefore := refsAndHead(repoPath)
+	result, err := historyTool(c, repoPath, tool, secrets, patterns, opts)
 	if err != nil {
 		kept.restore(true)
 		return nil, err
 	}
+	result.BackupBranch = backupBranch
 
-	if err := kept.restore(!result.Success); err != nil {
+	partly := false
+	if !result.Success {
+		after, errAfter := refsAndHead(repoPath)
+		partly = errBefore != nil || errAfter != nil || after != before
+	}
+
+	// The old index stages the old files, secrets included: it is only put
+	// back when no ref changed.
+	restoreErr := kept.restore(!result.Success && !partly)
+	switch {
+	case partly:
+		result.Message = fmt.Sprintf("History was partly rewritten with %s, then it failed: %s", tool, result.Message)
+		if !repo.bare {
+			if out, err := runTool(repoPath, nil, "git", "reset", "-q"); err != nil {
+				result.Message += "\n" + toolFailure("git reset", err, out).Message
+			} else {
+				result.Message += "\nThe index now matches the new HEAD: check git status before you commit."
+			}
+		}
+	case !result.Success && restoreErr == nil && !repo.bare:
+		result.Message += "\nCurrent files were not changed."
+	}
+	if restoreErr != nil {
 		result.Success = false
-		result.Message += fmt.Sprintf("\nCould not put back the uncommitted changes of %s: %v", strings.Join(dirty, ", "), err)
+		result.Message += fmt.Sprintf("\nCould not put back the uncommitted changes of %s: %v\nTheir copies are in %s.",
+			strings.Join(repo.dirty, ", "), restoreErr, kept.dir)
 	}
 	return result, nil
+}
+
+// refsAndHead describes every ref and HEAD, to tell whether a failed tool
+// changed any.
+func refsAndHead(repoPath string) (string, error) {
+	refs, err := gitOutput(repoPath, "for-each-ref", "--format=%(objectname) %(refname)")
+	if err != nil {
+		return "", err
+	}
+	head, _ := gitOutput(repoPath, "rev-parse", "-q", "--verify", "HEAD") // "" before the first commit
+	return refs + "\nHEAD " + head, nil
 }
 
 func (c *Cleaner) cleanWithFilterRepo(repoPath string, patterns []string, opts CleanOptions) (*CleanResult, error) {
@@ -468,9 +641,11 @@ func (c *Cleaner) cleanWithBFG(repoPath string, secrets []string, opts CleanOpti
 
 	// BFG rewrites the refs, not the index nor the working tree: bring the
 	// tracked files to the rewritten HEAD. They have no uncommitted changes
-	// (Clean checked it, or set them aside).
-	if out, err := runTool(repoPath, nil, "git", "reset", "-q", "--hard"); err != nil {
-		return toolFailure("git reset --hard after BFG", err, out), nil
+	// (Clean checked it, or set them aside). A bare repository has neither.
+	if isBare, _ := gitOutput(repoPath, "rev-parse", "--is-bare-repository"); isBare != "true" {
+		if out, err := runTool(repoPath, nil, "git", "reset", "-q", "--hard"); err != nil {
+			return toolFailure("git reset --hard after BFG", err, out), nil
+		}
 	}
 
 	return &CleanResult{
@@ -582,15 +757,28 @@ func writeTempFile(pattern string, lines []string) (string, error) {
 	return f.Name(), nil
 }
 
-// gitPath returns the path of name in the repository's git directory.
-func gitPath(repoPath, name string) (string, error) {
-	cmd := exec.Command("git", "rev-parse", "--git-path", name)
+// gitOutput runs git with args in repoPath and returns its output without
+// the final newline. The error holds git's own message.
+func gitOutput(repoPath string, args ...string) (string, error) {
+	cmd := exec.Command("git", args...)
 	cmd.Dir = repoPath
 	out, err := cmd.Output()
 	if err != nil {
-		return "", fmt.Errorf("git rev-parse --git-path %s: %w", name, err)
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
+			return "", fmt.Errorf("git %s: %v: %s", args[0], err, strings.TrimSpace(string(exitErr.Stderr)))
+		}
+		return "", fmt.Errorf("git %s: %v", args[0], err)
 	}
-	p := strings.TrimRight(string(out), "\r\n")
+	return strings.TrimRight(string(out), "\r\n"), nil
+}
+
+// gitPath returns the path of name in the repository's git directory.
+func gitPath(repoPath, name string) (string, error) {
+	p, err := gitOutput(repoPath, "rev-parse", "--git-path", name)
+	if err != nil {
+		return "", err
+	}
 	if !filepath.IsAbs(p) {
 		p = filepath.Join(repoPath, p)
 	}
@@ -598,40 +786,66 @@ func gitPath(repoPath, name string) (string, error) {
 }
 
 // trackedChanges returns the tracked paths with uncommitted changes, staged
-// or not, relative to the repository root; a rename gives both paths.
-// Untracked and ignored files are left out: a history rewrite does not
-// touch them.
-func trackedChanges(repoPath string) ([]string, error) {
-	cmd := exec.Command("git", "status", "--porcelain=v1", "-z", "--untracked-files=no")
-	cmd.Dir = repoPath
-	out, err := cmd.Output()
+// or not, relative to the repository root (a rename gives both paths), and
+// those with unresolved conflicts. Untracked and ignored files are left
+// out: a history rewrite does not touch them.
+func trackedChanges(repoPath string) (changed, unmerged []string, err error) {
+	out, err := gitOutput(repoPath, "status", "--porcelain=v1", "-z", "--untracked-files=no")
 	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			return nil, fmt.Errorf("git status: %v: %s", err, strings.TrimSpace(string(exitErr.Stderr)))
-		}
-		return nil, fmt.Errorf("git status: %v", err)
+		return nil, nil, err
 	}
 
-	var paths []string
-	entries := strings.Split(string(out), "\x00")
+	entries := strings.Split(out, "\x00")
 	for i := 0; i < len(entries); i++ {
 		entry := entries[i]
 		if len(entry) < 4 {
 			continue
 		}
-		paths = append(paths, entry[3:])
+		status, path := entry[:2], entry[3:]
+		changed = append(changed, path)
+		if strings.Contains(status, "U") || status == "AA" || status == "DD" {
+			unmerged = append(unmerged, path)
+		}
 		// "XY to\0from\0": the source of a rename is changed too (it is
 		// gone); the source of a copy is not.
-		status := entry[:2]
 		if strings.ContainsAny(status, "RC") && i+1 < len(entries) {
 			i++
 			if strings.Contains(status, "R") {
-				paths = append(paths, entries[i])
+				changed = append(changed, entries[i])
 			}
 		}
 	}
-	return paths, nil
+	return changed, unmerged, nil
+}
+
+// flaggedFiles returns the tracked files marked assume-unchanged or
+// skip-worktree, with their flags: git status does not show their changes.
+func flaggedFiles(repoPath string) ([]string, error) {
+	out, err := gitOutput(repoPath, "ls-files", "-v", "-z")
+	if err != nil {
+		return nil, err
+	}
+	var flagged []string
+	for _, entry := range strings.Split(out, "\x00") {
+		if len(entry) < 3 {
+			continue
+		}
+		// The tag of git ls-files -v: S for skip-worktree, lowercase for
+		// assume-unchanged (s for both).
+		var flags string
+		switch tag := entry[0]; {
+		case tag == 'S':
+			flags = "skip-worktree"
+		case tag == 's':
+			flags = "assume-unchanged, skip-worktree"
+		case tag >= 'a' && tag <= 'z':
+			flags = "assume-unchanged"
+		default:
+			continue
+		}
+		flagged = append(flagged, fmt.Sprintf("%s (%s)", entry[2:], flags))
+	}
+	return flagged, nil
 }
 
 // notInList returns the paths that are not in files, sorted, without
@@ -653,28 +867,14 @@ func notInList(paths []string, files map[string]bool) []string {
 	return out
 }
 
-// uncommittedMessage explains why Clean refuses to rewrite history.
-func uncommittedMessage(paths []string) string {
-	const limit = 10
-	shown, more := paths, ""
-	if len(paths) > limit {
-		shown = paths[:limit]
-		more = fmt.Sprintf("\n  ... and %d more", len(paths)-limit)
-	}
-	return fmt.Sprintf("Nothing was changed. These files have uncommitted changes, which rewriting history would discard:\n  %s%s\nCommit or undo these changes (see git status), then run Clean again. Untracked files do not matter.",
-		strings.Join(shown, "\n  "), more)
-}
-
 // originRemoteURL returns the URL of the "origin" remote, or "" if there is
 // none.
 func originRemoteURL(repoPath string) string {
-	cmd := exec.Command("git", "config", "--get", "remote.origin.url")
-	cmd.Dir = repoPath
-	out, err := cmd.Output()
+	url, err := gitOutput(repoPath, "config", "--get", "remote.origin.url")
 	if err != nil {
 		return ""
 	}
-	return strings.TrimSpace(string(out))
+	return strings.TrimSpace(url)
 }
 
 // filesWithSecrets returns the regular files of the list that still contain
@@ -709,16 +909,23 @@ type keptFile struct {
 	mode    os.FileMode
 }
 
+// setAsideDirName is the folder of the git directory where setAside keeps a
+// copy of what it set aside, until restore has put it back: if the clean is
+// interrupted (terminal closed, killed), the work is not lost.
+const setAsideDirName = "gitsecret-setaside"
+
 // setAsideState is what setAside saved, for restore.
 type setAsideState struct {
 	repoPath  string
+	dir       string // the copy on disk; "" when nothing was set aside
 	files     []keptFile
 	indexPath string
 	index     []byte
 }
 
-// setAside saves the working-tree content of paths, and the index, then
-// resets the tracked files to HEAD. With no paths it changes nothing.
+// setAside saves the working-tree content of paths, and the index, in
+// memory and on disk, then resets the tracked files to HEAD. With no paths
+// it changes nothing.
 func setAside(repoPath string, paths []string) (*setAsideState, error) {
 	s := &setAsideState{repoPath: repoPath}
 	if len(paths) == 0 {
@@ -754,6 +961,15 @@ func setAside(repoPath string, paths []string) (*setAsideState, error) {
 	}
 	s.indexPath, s.index = indexPath, index
 
+	dir, err := gitPath(repoPath, setAsideDirName)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.save(dir); err != nil {
+		return nil, fmt.Errorf("save a copy in %s: %v", dir, err)
+	}
+	s.dir = dir
+
 	// Every tracked file with uncommitted changes is in s.files, so this
 	// loses nothing. It leaves untracked files alone.
 	if out, err := runTool(repoPath, nil, "git", "reset", "-q", "--hard"); err != nil {
@@ -763,7 +979,49 @@ func setAside(repoPath string, paths []string) (*setAsideState, error) {
 	return s, nil
 }
 
-// restore writes back the files set aside and, with index, the index.
+// save writes what s holds to dir, a new folder, for the user to recover by
+// hand if the clean is interrupted before restore. On failure it leaves no
+// folder.
+func (s *setAsideState) save(dir string) (err error) {
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			os.RemoveAll(dir)
+		}
+	}()
+
+	var absent []string
+	for _, f := range s.files {
+		if !f.exists {
+			absent = append(absent, f.path)
+			continue
+		}
+		full := filepath.Join(dir, "files", filepath.FromSlash(f.path))
+		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+			return err
+		}
+		if err := os.WriteFile(full, f.content, f.mode); err != nil {
+			return err
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "index"), s.index, 0o600); err != nil {
+		return err
+	}
+	readme := "gitsecret set your uncommitted changes aside here while it rewrote the history.\n" +
+		"If this folder is still here, they may not have been put back:\n" +
+		"- files/ holds the files as they were in the work tree.\n" +
+		"- index is a copy of " + s.indexPath + ", staged changes included.\n"
+	if len(absent) > 0 {
+		readme += "- These files did not exist in the work tree: " + strings.Join(absent, ", ") + "\n"
+	}
+	readme += "Delete this folder once you have what you need.\n"
+	return os.WriteFile(filepath.Join(dir, "README.txt"), []byte(readme), 0o600)
+}
+
+// restore writes back the files set aside and, with index, the index. Once
+// all is back, it deletes the copy on disk.
 func (s *setAsideState) restore(index bool) error {
 	var errs []error
 	for _, f := range s.files {
@@ -788,6 +1046,11 @@ func (s *setAsideState) restore(index bool) error {
 	}
 	if index && s.indexPath != "" {
 		if err := os.WriteFile(s.indexPath, s.index, 0o644); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if len(errs) == 0 && s.dir != "" {
+		if err := os.RemoveAll(s.dir); err != nil {
 			errs = append(errs, err)
 		}
 	}

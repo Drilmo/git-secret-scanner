@@ -557,7 +557,9 @@ func (m Model) viewCleanForm() string {
 	sb.WriteString("\n")
 	sb.WriteString("  • This rewrites git history permanently\n")
 	sb.WriteString("  • A force push is needed afterwards\n")
-	sb.WriteString("  • Uncommitted changes outside the scanned files stop the clean\n")
+	sb.WriteString("  • Uncommitted changes stop the clean (with source both,\n")
+	sb.WriteString("    only those outside the scanned files)\n")
+	sb.WriteString("  • So do stash entries, and a merge or rebase in progress\n")
 	sb.WriteString("  • All collaborators must re-clone after push\n")
 	sb.WriteString("  • Always rotate exposed credentials\n")
 	sb.WriteString("\n\n")
@@ -677,6 +679,7 @@ func (m Model) viewCleanProgress() string {
 	sb.WriteString(" Cleaning secrets...\n\n")
 
 	sb.WriteString(warningStyle.Render("This may take a while for large repositories."))
+	sb.WriteString("\n\n" + helpStyle.Render("Ctrl+C and Esc wait until the clean has finished."))
 
 	return boxStyle.Render(sb.String())
 }
@@ -804,6 +807,9 @@ func (m Model) viewCleanResults() string {
 			sb.WriteString(titleStyle.Render("❌ Clean Failed"))
 			sb.WriteString("\n\n")
 			sb.WriteString(errorStyle.Render(result.Message))
+			if result.OriginURL != "" {
+				sb.WriteString("\n\n" + warningStyle.Render("git-filter-repo removed the origin remote. Add it back: git remote add origin "+result.OriginURL))
+			}
 		}
 	}
 

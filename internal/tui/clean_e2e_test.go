@@ -193,6 +193,13 @@ func TestCleanE2EOnWorkingRepo(t *testing.T) {
 			if !strings.Contains(history, "***REMOVED***") {
 				t.Errorf("git log --all -p has no ***REMOVED***:\n%s", history)
 			}
+			// Nor in any object of the repository, reachable or not.
+			objects := e2eGit(t, repo, "cat-file", "--batch-all-objects", "--batch")
+			for _, v := range e2eValues {
+				if strings.Contains(objects, v) {
+					t.Errorf("%q is still in an object of the repository", v)
+				}
+			}
 
 			err = filepath.WalkDir(repo, func(path string, d fs.DirEntry, err error) error {
 				if err != nil {

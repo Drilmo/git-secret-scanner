@@ -140,7 +140,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.KeyMsg:
-		// ctrl+c always quits
+		// No key quits or leaves while a clean runs: it may have set
+		// uncommitted changes aside, and puts them back when it ends.
+		if m.view == ViewCleanProgress {
+			return m, nil
+		}
+
+		// Elsewhere, ctrl+c always quits
 		if msg.String() == "ctrl+c" {
 			return m, tea.Quit
 		}
