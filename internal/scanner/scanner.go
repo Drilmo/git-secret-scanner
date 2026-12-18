@@ -164,14 +164,21 @@ type valueData struct {
 	lastSeen  time.Time
 }
 
-func (s *Scanner) searchKeyword(repoPath, keyword, branch string, index map[string]*secretData, mu *sync.Mutex) int {
-	args := []string{
-		"log",
-		branch,
-		fmt.Sprintf("-S%s", keyword),
-		"--pretty=format:COMMIT_START|%H|%an|%aI",
-		"-p",
+// pickaxeArgs returns the git log pickaxe arguments for keyword.
+// git log -S is case-sensitive; -i (--regexp-ignore-case) makes it
+// honour Settings.CaseSensitive == false like the line filter does.
+func (s *Scanner) pickaxeArgs(keyword string) []string {
+	args := []string{fmt.Sprintf("-S%s", keyword)}
+	if !s.config.Settings.CaseSensitive {
+		args = append(args, "-i")
 	}
+	return args
+}
+
+func (s *Scanner) searchKeyword(repoPath, keyword, branch string, index map[string]*secretData, mu *sync.Mutex) int {
+	args := []string{"log", branch}
+	args = append(args, s.pickaxeArgs(keyword)...)
+	args = append(args, "--pretty=format:COMMIT_START|%H|%an|%aI", "-p")
 
 	// Add file exclusions (all pathspecs after single --)
 	if len(s.config.ExcludeBinaryExtensions) > 0 {
@@ -412,13 +419,9 @@ func (s *Scanner) ScanStream(repoPath, outputPath string, opts ScanOptions) (int
 }
 
 func (s *Scanner) streamKeyword(repoPath, keyword, branch string, file *os.File, seen map[string]bool) int {
-	args := []string{
-		"log",
-		branch,
-		fmt.Sprintf("-S%s", keyword),
-		"--pretty=format:COMMIT|%H|%an|%aI",
-		"-p",
-	}
+	args := []string{"log", branch}
+	args = append(args, s.pickaxeArgs(keyword)...)
+	args = append(args, "--pretty=format:COMMIT|%H|%an|%aI", "-p")
 
 	// Add file exclusions (all pathspecs after single --)
 	if len(s.config.ExcludeBinaryExtensions) > 0 {
