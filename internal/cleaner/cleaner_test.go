@@ -89,6 +89,9 @@ func newTestRepo(t *testing.T) string {
 	needProgram(t, "git")
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	// git reads the global ignore file $XDG_CONFIG_HOME/git/ignore (else
+	// ~/.config/git/ignore) even with GIT_CONFIG_GLOBAL=/dev/null.
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	for _, k := range gitLocalEnvVars {
 		if _, ok := os.LookupEnv(k); ok {
 			t.Setenv(k, "")
@@ -443,14 +446,12 @@ func TestCleanReportsAPartlyRewrittenHistory(t *testing.T) {
 
 	// A tool that rewrites the branch and removes origin, as
 	// git-filter-repo does, then fails.
-	saved := historyTool
-	t.Cleanup(func() { historyTool = saved })
-	historyTool = func(c *Cleaner, repoPath, tool string, secrets, patterns []string, opts CleanOptions) (*CleanResult, error) {
+	fakeHistoryTool(t, func(c *Cleaner, repoPath, tool string, secrets, patterns []string, opts CleanOptions) (*CleanResult, error) {
 		writeFile(t, repoPath, ".env", "DB_PASSWORD=***REMOVED***\n")
 		runGit(t, repoPath, "commit", "-q", "-a", "-m", "rewritten")
 		runGit(t, repoPath, "remote", "remove", "origin")
 		return &CleanResult{Message: "fake-tool failed: exit status 1"}, nil
-	}
+	})
 
 	res, err := New().Clean(repo, testSecrets, CleanOptions{
 		Tool:      "filter-repo",
@@ -667,6 +668,8 @@ func TestCleanLeavesNoBackupWhenItCannotSetChangesAside(t *testing.T) {
 	}
 	before := snapshot(t, repo)
 	backups := t.TempDir()
+	// The tool is probed first: it does not need to be installed here.
+	fakeToolsInstalled(t)
 
 	res, err := New().Clean(repo, testSecrets, CleanOptions{
 		Tool:      "filter-repo",
@@ -853,12 +856,15 @@ func TestToolChecksUseExitCode(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell scripts as fake programs")
 	}
+	// No bfg.jar in the current folder: java is not tried (TestBFGCommand
+	// covers a java that fails).
+	chdir(t, t.TempDir())
 	fakePrograms(t, 1, "git", "bfg", "java")
 	if HasFilterRepo() {
 		t.Error("HasFilterRepo is true when git filter-repo --version exits 1")
 	}
 	if HasBFG() {
-		t.Error("HasBFG is true when bfg and java exit 1")
+		t.Error("HasBFG is true when bfg exits 1 and there is no bfg.jar")
 	}
 	fakePrograms(t, 0, "git", "bfg")
 	if !HasFilterRepo() {

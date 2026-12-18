@@ -7,17 +7,21 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // backupRepository writes every ref of repoPath, with all their history, to
 // a new git bundle outside the repository, that only the user can read, and
 // checks it with git bundle verify. The bundle goes to dir when it is set;
 // otherwise to the folder that holds the repository (see defaultBackupDir),
-// or to the temp folder when that one is not writable. It returns the path
-// of the bundle or, when it could not write a complete one, a refusal: then
-// it leaves no file behind, and the repository is as it was.
+// or to the temp folder when that one is not writable. It never goes in a
+// work tree nor in a git directory, where git add -A would pick it up: a
+// folder that is in one is skipped, whoever chose it. It returns the path of
+// the bundle or, when it could not write a complete one, a refusal: then it
+// leaves no file behind, and the repository is as it was.
 func backupRepository(repoPath string, bare bool, dir string) (bundle, refused string) {
 	cannot := func(err error) (string, string) {
 		return "", refusal(fmt.Sprintf("Cannot write a backup of the repository (git bundle) before the clean: %v", err), nil,
@@ -30,21 +34,29 @@ func backupRepository(repoPath string, bare bool, dir string) (bundle, refused s
 		return cannot(err)
 	}
 	if refs == "" {
-		return "", refusal("The repository has no commits, so it has no history to clean.", nil,
-			"Run Clean on the results of a scan of the current files only (source Current).")
+		// A detached HEAD alone still has commits, and git bundle --all
+		// takes HEAD.
+		if _, err := gitOutput(repoPath, "rev-parse", "-q", "--verify", "HEAD"); err != nil {
+			return "", refusal("The repository has no commits, so it has no history to clean.", nil,
+				"Run Clean on the results of a scan of the current files only (source Current).")
+		}
 	}
 
 	parent, name, err := defaultBackupDir(repoPath, bare)
 	if err != nil {
 		return cannot(err)
 	}
-	dirs := []string{parent, os.TempDir()}
+	dirs := []string{outsideGit(parent), os.TempDir()}
 	if dir != "" {
 		dirs = []string{dir}
 	}
 	var f *os.File
 	var errs []error
 	for _, d := range dirs {
+		if g := enclosingGit(d); g != "" {
+			errs = append(errs, fmt.Errorf("%s is inside the git repository %s", d, g))
+			continue
+		}
 		if f, err = createBundleFile(d, name, time.Now()); err == nil {
 			break
 		}
@@ -90,8 +102,9 @@ func backupRepository(repoPath string, bare bool, dir string) (bundle, refused s
 // defaultBackupDir returns the folder for the backup bundle of repoPath, and
 // the name of the repository: the folder that holds its top level (its git
 // directory when it is bare). For a linked work tree inside the main one, it
-// is the folder that holds the main one. Either way, the bundle is in no work
-// tree of the repository, nor in its git directory.
+// is the folder that holds the main one. That folder may still be in a work
+// tree or a git directory (of a superproject, of a bare repository that holds
+// its work trees...): backupRepository goes up out of it with outsideGit.
 func defaultBackupDir(repoPath string, bare bool) (dir, name string, err error) {
 	var top string
 	if bare {
@@ -138,6 +151,40 @@ func within(path, dir string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
+// enclosingGit returns the git directory or the work tree that git finds dir
+// in, or "" when dir is in neither (or git cannot tell). A file written there
+// would be in a repository: untracked in a work tree, where git add -A
+// commits it.
+func enclosingGit(dir string) string {
+	if in, err := gitOutput(dir, "rev-parse", "--is-inside-git-dir"); err == nil && in == "true" {
+		if g, err := gitOutput(dir, "rev-parse", "--absolute-git-dir"); err == nil {
+			return g
+		}
+	}
+	if top, err := gitOutput(dir, "rev-parse", "--show-toplevel"); err == nil && top != "" {
+		return top
+	}
+	return ""
+}
+
+// outsideGit returns dir, or the nearest folder above it that is in no work
+// tree and no git directory: the folder that holds a submodule is in its
+// superproject, and a bare repository may hold its work trees.
+func outsideGit(dir string) string {
+	if real, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = real
+	}
+	for {
+		g := enclosingGit(dir)
+		// Only upwards: with GIT_DIR set, every folder is "in" the same one.
+		next := filepath.Dir(g)
+		if g == "" || next == dir || !within(dir, next) {
+			return dir
+		}
+		dir = next
+	}
+}
+
 // createBundleFile creates in dir a new file named
 // <name>-before-clean-<date>-<time>.bundle (with -2, -3... before .bundle
 // when that one exists) that only the user can read: the bundle holds the
@@ -164,11 +211,21 @@ func createBundleFile(dir, name string, now time.Time) (*os.File, error) {
 // the repository from it, and that it must be deleted once the clean has
 // been checked.
 func BackupAdvice(bundle string) string {
-	arg := bundle
-	if strings.ContainsAny(arg, " \t") {
-		arg = `"` + arg + `"`
-	}
 	return "Backup of the repository before the clean: " + bundle + "\n" +
-		"To restore it: git clone " + arg + " <new folder>\n" +
+		"To restore it: git clone " + shellArg(bundle) + " <new folder>\n" +
 		"It still holds the secrets: delete it once you have checked the clean."
+}
+
+// shellArg quotes arg for a POSIX shell (cmd.exe and PowerShell on Windows)
+// when it has a character outside a safe set.
+func shellArg(arg string) string {
+	if strings.IndexFunc(arg, func(r rune) bool {
+		return !(r == '/' || r == '.' || r == '_' || r == '-' || r == '+' || r == ':' || r == '@' || r == ',' || r == '=' || unicode.IsLetter(r) || unicode.IsDigit(r))
+	}) < 0 {
+		return arg
+	}
+	if runtime.GOOS == "windows" {
+		return `"` + arg + `"`
+	}
+	return "'" + strings.ReplaceAll(arg, "'", `'\''`) + "'"
 }

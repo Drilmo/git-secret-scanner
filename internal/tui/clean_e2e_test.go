@@ -49,6 +49,9 @@ func e2eIsolateGit(t *testing.T) {
 	}
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	// git reads the global ignore file $XDG_CONFIG_HOME/git/ignore (else
+	// ~/.config/git/ignore) even with GIT_CONFIG_GLOBAL=/dev/null.
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	for _, k := range e2eGitLocalEnvVars {
 		if _, ok := os.LookupEnv(k); ok {
 			t.Setenv(k, "")

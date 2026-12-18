@@ -148,6 +148,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 
+		// Esc does not leave a running scan: its results, and the warning
+		// about its output file, only show on the screen that follows it.
+		if m.view == ViewScanProgress && msg.String() == "esc" {
+			return m, nil
+		}
+
 		// Elsewhere, ctrl+c always quits
 		if msg.String() == "ctrl+c" {
 			return m, tea.Quit
