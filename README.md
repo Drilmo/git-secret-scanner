@@ -21,7 +21,7 @@ The Python version is designed for **enterprise environments** where Go or pre-b
 ## Features
 
 - **Interactive interface** — No CLI flags to remember
-- **Optimized scanning** — Uses `git log -S` (pickaxe) for fast searching
+- **Optimized scanning** — Uses `git log -G` to list only the commits that add or remove a line holding a keyword, value changes included (case-insensitive by default)
 - **3 scan modes** — Full, Fast, Stream for different repo sizes
 - **3 scan sources** — Current files, Git history, or both
 - **Configurable patterns** — Multiple regex formats for key-value extraction
@@ -144,7 +144,7 @@ The main menu provides 5 options:
 
 ## 1. Scan Repository
 
-Scans a git repository for secrets (passwords, tokens, API keys, etc.) using `git log -S` (pickaxe search).
+Scans a git repository for secrets (passwords, tokens, API keys, etc.) using `git log -G`, which lists every commit that adds or removes a line holding a keyword, so a changed value (`DB_PASSWORD=old` → `DB_PASSWORD=new`) is found too.
 
 ### Scan Form Options
 
@@ -206,8 +206,9 @@ Scans a git repository for secrets (passwords, tokens, API keys, etc.) using `gi
 
 1. For each keyword group (password, secret, token, api_key, etc.), runs:
    ```
-   git log --all -S<keyword> --pretty=format:COMMIT_START|%H|%an|%aI -p
+   git log --all -G<keyword> -i --pretty=format:COMMIT_START|%H|%an|%aI -p
    ```
+   `-G` lists every commit that adds or removes a line matching the keyword (escaped to match literally), so a changed value is found even when the number of occurrences stays the same. `-i` makes the search case-insensitive, the default; it is dropped when `caseSensitive` is `true`.
 2. Parses the diff output to find lines containing the keyword
 3. Applies extraction patterns (regex) to extract key-value pairs
 4. Filters out false positives (code patterns, URLs, common placeholders)

@@ -315,6 +315,41 @@ func newDiffScanner(r io.Reader) *bufio.Scanner {
 	return scanner
 }
 
+// maxCurrentFile is the size of the largest working-tree file the current
+// scans read: a larger one is skipped (see readableCurrentFile).
+const maxCurrentFile = 1024 * 1024
+
+// readableCurrentFile reports whether the current scans read the file at
+// path, of Walk info info: only a regular file, or a link to one, of at most
+// maxCurrentFile bytes. Walk gives Lstat info, so a link is followed here: a
+// FIFO would block the open, and a device such as /dev/zero has no end.
+func readableCurrentFile(path string, info os.FileInfo) bool {
+	if info.Mode()&os.ModeSymlink != 0 {
+		st, err := os.Stat(path)
+		if err != nil {
+			return false
+		}
+		info = st
+	}
+	return info.Mode().IsRegular() && info.Size() <= maxCurrentFile
+}
+
+// newFileScanner returns a line scanner over a working-tree file of at most
+// maxCurrentFile bytes. bufio.Scanner's default limit of 64 KiB ended the
+// scan at the first longer line (bufio.ErrTooLong, never checked), and every
+// secret after it was lost. The buffer may grow to maxCurrentFile+1 bytes,
+// so no line of such a file is dropped, not even a last line, without a
+// newline, that fills the whole file. A longer line (the file grew after the
+// size check) is dropped by skipLongLines instead of ending the scan. The
+// buffer starts at the Scanner's default 4 KiB (nil), not at its maximum:
+// each file is read once per keyword.
+func newFileScanner(r io.Reader) *bufio.Scanner {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(nil, maxCurrentFile+1)
+	scanner.Split(skipLongLines(maxCurrentFile + 1))
+	return scanner
+}
+
 // unquoteCPath undoes the C-style quoting git applies to a path it prints
 // between double quotes: the escapes \a \b \t \n \v \f \r \" \\ and \ooo (an
 // octal byte). ok is false if q is not one well-formed quoted string.
@@ -374,22 +409,72 @@ func unquoteCPath(q string) (path string, ok bool) {
 // introduces, or "" if the scan must skip it: a path the config ignores, or
 // a header it cannot read. The caller resets its current file to this value,
 // so the lines of a skipped file are never credited to the file printed
-// before it.
+// before it. When the file has a hunk, its "+++ " line then gives the path
+// for sure (newPathFile).
 //
-// The path is what follows the first " b/" of the header. git C-quotes a
-// path holding a tab, a quote, a backslash or a control character, whatever
-// core.quotePath says: the header is then
+// git C-quotes a path holding a tab, a quote, a backslash or a control
+// character, whatever core.quotePath says: the header is then
 // diff --git "a/t\tab.env" "b/t\tab.env", and the path is the unquoted
 // "b/..." string. A header holding ` "b/` is always of that kind, since an
-// unquoted path cannot hold a quote.
+// unquoted path cannot hold a quote. Otherwise the header is
+// diff --git a/<old> b/<new>, and a path may hold " b/" itself
+// (plan b/x.env). When old and new are the same, the path is found when both
+// halves match (sameSidesPath): both sides have the same length, so only the
+// middle split can match, and git apply reaches the same answer by trying
+// each space. A rename can match too (q -> "q b/q b/q" prints
+// "a/q b/q b/q b/q", read as "q b/q"): its "+++ " line corrects it.
+// Otherwise (a rename or a copy) it is what follows the first " b/", which is
+// wrong when the old path holds " b/": the "+++ " line corrects it.
 func (s *Scanner) diffHeaderFile(line string) string {
 	file := ""
 	if idx := strings.Index(line, ` "b/`); idx != -1 {
 		if p, ok := unquoteCPath(line[idx+1:]); ok {
 			file = strings.TrimPrefix(p, "b/")
 		}
+	} else if p, ok := sameSidesPath(strings.TrimPrefix(line, "diff --git ")); ok {
+		file = p
 	} else if idx := strings.Index(line, " b/"); idx != -1 {
 		file = line[idx+3:]
+	}
+	if file != "" && s.config.ShouldIgnoreFile(file) {
+		return ""
+	}
+	return file
+}
+
+// sameSidesPath returns p when rest is "a/" + p + " b/" + p, the end of the
+// "diff --git" header of a file that keeps its path. Both sides have the same
+// length, so the middle of rest is the one place where they can split.
+func sameSidesPath(rest string) (string, bool) {
+	n := len(rest) - len("a/ b/")
+	if n <= 0 || n%2 != 0 || !strings.HasPrefix(rest, "a/") {
+		return "", false
+	}
+	n /= 2
+	p := rest[2 : 2+n]
+	if rest[2+n:5+n] != " b/" || rest[5+n:] != p {
+		return "", false
+	}
+	return p, true
+}
+
+// newPathFile returns the path of the "+++ " line of a diff header, or "" if
+// the scan must skip the lines that follow: a deleted file (+++ /dev/null), a
+// path the config ignores, or a line it cannot read. git prints this line
+// after the "diff --git" one and before the first hunk of every file that has
+// a hunk, so it names the file of every "+" line, renamed or not, whatever
+// the header holds. git ends it with a tab when the path holds a space
+// (+++ b/plan b/x.env\t); an unquoted path cannot hold a tab, which git
+// would quote. A quoted path is unquoted as in diffHeaderFile.
+func (s *Scanner) newPathFile(line string) string {
+	name := strings.TrimSuffix(strings.TrimPrefix(line, "+++ "), "\t")
+	file := ""
+	if strings.HasPrefix(name, `"`) {
+		if p, ok := unquoteCPath(name); ok && strings.HasPrefix(p, "b/") {
+			file = p[len("b/"):]
+		}
+	} else if strings.HasPrefix(name, "b/") {
+		file = name[len("b/"):]
 	}
 	if file != "" && s.config.ShouldIgnoreFile(file) {
 		return ""
@@ -418,6 +503,10 @@ func (s *Scanner) searchKeyword(repoPath, keyword, branch string, index map[stri
 
 	var currentCommit *commitInfo
 	var currentFile string
+	// inHeader: from a "diff --git" line to the first hunk ("@@") of its
+	// file. A "+++ " line there gives the path; in a hunk it is an added line
+	// that starts with "++".
+	var inHeader bool
 	var findings int
 
 	for scanner.Scan() {
@@ -432,16 +521,28 @@ func (s *Scanner) searchKeyword(repoPath, keyword, branch string, index map[stri
 					date:   parts[3],
 				}
 				currentFile = ""
+				inHeader = false
 			}
 			continue
 		}
 
 		if strings.HasPrefix(line, "diff --git") {
 			currentFile = s.diffHeaderFile(line)
+			inHeader = true
 			continue
 		}
 
-		if strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++") && currentCommit != nil && currentFile != "" {
+		if inHeader && strings.HasPrefix(line, "+++ ") {
+			currentFile = s.newPathFile(line)
+			continue
+		}
+
+		if strings.HasPrefix(line, "@@") {
+			inHeader = false
+			continue
+		}
+
+		if strings.HasPrefix(line, "+") && currentCommit != nil && currentFile != "" {
 			content := line[1:]
 
 			// Check if contains keyword
@@ -649,6 +750,7 @@ func (s *Scanner) streamKeyword(repoPath, keyword, branch string, file *os.File,
 
 	var currentCommit *commitInfo
 	var currentFile string
+	var inHeader bool // see searchKeyword
 	var count int
 
 	for scanner.Scan() {
@@ -663,16 +765,28 @@ func (s *Scanner) streamKeyword(repoPath, keyword, branch string, file *os.File,
 					date:   parts[3],
 				}
 				currentFile = ""
+				inHeader = false
 			}
 			continue
 		}
 
 		if strings.HasPrefix(line, "diff --git") {
 			currentFile = s.diffHeaderFile(line)
+			inHeader = true
 			continue
 		}
 
-		if strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++") && currentCommit != nil && currentFile != "" {
+		if inHeader && strings.HasPrefix(line, "+++ ") {
+			currentFile = s.newPathFile(line)
+			continue
+		}
+
+		if strings.HasPrefix(line, "@@") {
+			inHeader = false
+			continue
+		}
+
+		if strings.HasPrefix(line, "+") && currentCommit != nil && currentFile != "" {
 			content := line[1:]
 
 			searchIn := content
@@ -804,7 +918,7 @@ func (s *Scanner) streamCurrentFiles(repoPath, keyword string, outFile *os.File,
 			}
 		}
 
-		if info.Size() > 1024*1024 {
+		if !readableCurrentFile(path, info) {
 			return nil
 		}
 
@@ -824,7 +938,7 @@ func (s *Scanner) streamFileMatches(relPath, fullPath, keyword string, outFile *
 	}
 	defer file.Close()
 
-	fileScanner := bufio.NewScanner(file)
+	fileScanner := newFileScanner(file)
 	keywordLower := strings.ToLower(keyword)
 	var count int
 
@@ -932,8 +1046,7 @@ func (s *Scanner) grepCurrentFiles(repoPath, keyword string, index map[string]*s
 			}
 		}
 
-		// Skip large files (> 1MB)
-		if info.Size() > 1024*1024 {
+		if !readableCurrentFile(path, info) {
 			return nil
 		}
 
@@ -950,7 +1063,7 @@ func (s *Scanner) searchFileForKeyword(relPath, fullPath, keyword string, index 
 	}
 	defer file.Close()
 
-	scanner := bufio.NewScanner(file)
+	scanner := newFileScanner(file)
 	keywordLower := strings.ToLower(keyword)
 
 	for scanner.Scan() {

@@ -19,6 +19,7 @@ from gitsecret.scanner import (
     _git_log_env,
     _instant,
     _parse_diff_path,
+    _parse_new_path,
 )
 
 # Captured at import time so the recording subclass below always derives from
@@ -263,6 +264,12 @@ class ParseDiffPathTest(unittest.TestCase):
         # Plain headers.
         r"diff --git a/.env b/.env": ".env",
         r"diff --git a/dir/sub/x.env b/dir/sub/x.env": "dir/sub/x.env",
+        # The same path on both sides is read by its length, whatever " b/"
+        # it holds.
+        r"diff --git a/web/.env b/web/.env": "web/.env",
+        r"diff --git a/lib/b/x.env b/lib/b/x.env": "lib/b/x.env",
+        r"diff --git a/plan b/x.env b/plan b/x.env": "plan b/x.env",
+        r"diff --git a/ b/x b/ b/x": " b/x",
         # A rename: the new name is the "b/" side.
         r"diff --git a/old.env b/new.env": "new.env",
         # A non-ASCII path is printed as it is (core.quotePath=false).
@@ -325,6 +332,40 @@ class ParseDiffPathTest(unittest.TestCase):
         for text in ("", '"', "abc", '"abc', 'abc"'):
             with self.subTest(text=text):
                 self.assertIsNone(_c_unquote(text))
+
+
+class ParseNewPathTest(unittest.TestCase):
+    """_parse_new_path reads the path of the "+++ " line of a diff header,
+    which names the file of the hunks that follow, renamed or not."""
+
+    READ = {
+        "+++ b/x.env": "x.env",
+        "+++ b/lib/b/x.env": "lib/b/x.env",
+        # git ends the line with a tab when the path holds a space.
+        "+++ b/plan b/x.env\t": "plan b/x.env",
+        "+++ b/x.env \t": "x.env ",
+        r'+++ "b/t\tab.env"': "t\tab.env",
+        '+++ "b/q\\" b/y.env"\t': 'q" b/y.env',
+    }
+
+    NOT_READABLE = (
+        # A deleted file has no new path.
+        "+++ /dev/null",
+        "+++ b/",
+        '+++ "b/x',
+        '+++ "a/x"',
+        "+++ x.env",
+    )
+
+    def test_reads_the_path(self):
+        for line, want in self.READ.items():
+            with self.subTest(line=line):
+                self.assertEqual(want, _parse_new_path(line))
+
+    def test_returns_none_when_the_path_is_not_readable(self):
+        for line in self.NOT_READABLE:
+            with self.subTest(line=line):
+                self.assertIsNone(_parse_new_path(line))
 
 
 def _has_secret(result, file, key, value):
@@ -481,6 +522,121 @@ class CurrentScanTest(_TempRepoMixin, unittest.TestCase):
         self.assertTrue(
             _has_entry(entries, ".env", "DB_PASSWORD", "Sup3rS3cret!"),
             "DB_PASSWORD not found, entries: %r" % (entries,),
+        )
+
+
+class CurrentLongLineTest(_TempRepoMixin, unittest.TestCase):
+    """The Go working-tree scans stopped reading a file at its first line
+    over 64 KiB (bufio.Scanner's default limit) and lost the secrets after
+    it. Python reads lines with no length limit: this keeps it so. No git
+    repository is needed: the working-tree scans only walk the directory."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        with open(os.path.join(self.dir, "long.env"), "w") as f:
+            f.write("a" * (200 * 1024) + "\n" + ENV_CONTENT)
+        self.scanner = Scanner(default_config())
+
+    def test_scan_current_reads_past_a_long_line(self):
+        result = self.scanner.scan_current(self.dir)
+        self.assertTrue(
+            _has_secret(result, "long.env", "DB_PASSWORD", "Sup3rS3cret!"),
+            "secrets: %r" % (result.secrets,),
+        )
+
+    def test_scan_current_stream_reads_past_a_long_line(self):
+        out = self.out_path()
+        self.scanner.scan_current_stream(self.dir, out)
+        entries = _read_jsonl(out)
+        self.assertTrue(
+            _has_entry(entries, "long.env", "DB_PASSWORD", "Sup3rS3cret!"),
+            "entries: %r" % (entries,),
+        )
+
+
+class CurrentNonRegularFileTest(_TempRepoMixin, unittest.TestCase):
+    """os.walk lists a link to a FIFO with the files, and getsize of a FIFO is
+    0, so the size check let it through and open() blocked, waiting for a
+    writer that never comes: the scan hung. (A device such as /dev/zero is
+    worse, since it has no end and the line loop grows in memory; a FIFO fails
+    the same way without eating the CI.) The working-tree scans must skip it
+    and still find the secrets of the regular files. Each scan runs in a
+    daemon thread that is given TIMEOUT seconds, so that an old scanner fails
+    the test instead of hanging the suite. The cleanup frees a thread stuck in
+    open() by opening the FIFO for writing."""
+
+    TIMEOUT = 5
+
+    def setUp(self):
+        if not hasattr(os, "mkfifo") or os.name == "nt":
+            self.skipTest("no os.mkfifo")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        with open(os.path.join(self.dir, "ok.env"), "w") as f:
+            f.write("DB_PASSWORD=Okay1Value77\n")
+        # The FIFO lives in a second dir: only the link is in the scanned dir.
+        fifo_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(fifo_dir.cleanup)
+        fifo = os.path.join(fifo_dir.name, "pipe")
+        try:
+            os.mkfifo(fifo)
+            os.symlink(fifo, os.path.join(self.dir, "z.env"))
+        except OSError as e:
+            self.skipTest("cannot create a FIFO and a link to it: %s" % (e,))
+        # addCleanup is LIFO: this one runs before the temp dirs are removed.
+        self.addCleanup(self.free_blocked_open, fifo)
+        self.scanner = Scanner(default_config())
+
+    @staticmethod
+    def free_blocked_open(fifo):
+        """Free a thread stuck in open(fifo): a non-blocking open for writing
+        succeeds when a reader waits (ENXIO, ignored, when nobody does: the
+        fixed case), which lets the reader's open() return."""
+        try:
+            os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+        except OSError:
+            pass
+
+    def run_bounded(self, scan):
+        """Return scan(), run in a daemon thread; fail when it is still
+        running after TIMEOUT seconds."""
+        outcome = {}
+
+        def target():
+            try:
+                outcome["result"] = scan()
+            except BaseException as e:
+                outcome["error"] = e
+
+        thread = threading.Thread(target=target, daemon=True)
+        thread.start()
+        thread.join(self.TIMEOUT)
+        if thread.is_alive():
+            self.fail(
+                "the scan is still running after %s s: it opens the link to "
+                "a FIFO and waits for a writer" % (self.TIMEOUT,)
+            )
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome["result"]
+
+    def test_scan_current_skips_a_link_to_a_fifo(self):
+        result = self.run_bounded(lambda: self.scanner.scan_current(self.dir))
+        self.assertTrue(
+            _has_secret(result, "ok.env", "DB_PASSWORD", "Okay1Value77"),
+            "secrets: %r" % (result.secrets,),
+        )
+
+    def test_scan_current_stream_skips_a_link_to_a_fifo(self):
+        out = self.out_path()
+        self.run_bounded(lambda: self.scanner.scan_current_stream(self.dir, out))
+        entries = _read_jsonl(out)
+        self.assertTrue(
+            _has_entry(entries, "ok.env", "DB_PASSWORD", "Okay1Value77"),
+            "entries: %r" % (entries,),
         )
 
 
@@ -988,7 +1144,8 @@ class _FakeGit:
 
 class CurrentFileResetTest(unittest.TestCase):
     """A "+" line belongs to the file of the last "diff --git" line read in
-    its own commit. When it has no such line, or when that line holds no
+    its own commit; a "+++ " line in the file header then gives the path
+    (_parse_new_path). When it has no such line, or when that line holds no
     readable path, the line belongs to no file: it must not be credited to the
     file of the previous diff. A quoted path is read (_parse_diff_path): its
     lines belong to the real path."""
@@ -1021,6 +1178,40 @@ class CurrentFileResetTest(unittest.TestCase):
             + 'diff --git "a/we\\"ird.env" "b/we\\"ird.env\n'
             "+DB_PASSWORD=Bbb2value2222\n",
             {FIRST_SECRET},
+        ),
+        # A rename from a path holding " b/": the header cannot tell where
+        # the new path starts, its "+++ " line can. git ends a "---" or
+        # "+++" line with a tab when its path holds a space.
+        "rename from a path holding b/": (
+            FIRST_COMMIT
+            + "diff --git a/old b/a.env b/new.env\n"
+            "similarity index 68%\n"
+            "rename from old b/a.env\n"
+            "rename to new.env\n"
+            "--- a/old b/a.env\t\n"
+            "+++ b/new.env\n"
+            "@@ -1 +1 @@\n"
+            "-DB_PASSWORD=Ddd0value0000\n"
+            "+DB_PASSWORD=Ddd4value4444\n",
+            {FIRST_SECRET, ("new.env", "DB_PASSWORD", "Ddd4value4444")},
+        ),
+        # In a hunk, a "+++" line is an added line that starts with "++",
+        # not the path of another file.
+        "added lines starting with ++": (
+            FIRST_COMMIT
+            + "diff --git a/h.env b/h.env\n"
+            "new file mode 100644\n"
+            "--- /dev/null\n"
+            "+++ b/h.env\n"
+            "@@ -0,0 +1,3 @@\n"
+            "+++ b/other.env\n"
+            '+++"db_password": "Eee5value5555"\n'
+            "+DB_PASSWORD=Fff6value6666\n",
+            {
+                FIRST_SECRET,
+                ("h.env", "db_password", "Eee5value5555"),
+                ("h.env", "DB_PASSWORD", "Fff6value6666"),
+            },
         ),
     }
 
@@ -1118,6 +1309,78 @@ class QuotedPathTest(_TempRepoMixin, unittest.TestCase):
                     _entry_files_with_value(entries, value),
                     "entries: %r" % (entries,),
                 )
+
+
+@unittest.skipIf(shutil.which("git") is None, "git not available")
+class PathHoldingBTest(_TempRepoMixin, unittest.TestCase):
+    """The old parser took the path after the first " b/" of the
+    'diff --git a/<old> b/<new>' header, so a path holding " b/"
+    (plan b/x.env), or the new path of a file renamed from one, was cut at
+    the wrong place. web/.env and lib/b/x.env hold a "b/" without the space.
+    The rename comes with a content change, so its diff has a hunk; its
+    header is 'diff --git a/old b/a.env b/new.env'.
+
+    hunk.env adds two lines that start with "++": in a hunk, "+++ b/other.env"
+    is an added line, not the path of another file, and the lines after it
+    stay credited to hunk.env (api_token here)."""
+
+    LINES = "LINE1=one\nLINE2=two\nLINE3=three\nLINE4=four\nLINE5=five\n"
+    # (file, key, value): every secret under its own path, and nothing else.
+    WANT = {
+        ("web/.env", "DB_PASSWORD", "WebValue1111"),
+        ("lib/b/x.env", "DB_PASSWORD", "LibValue1111"),
+        ("plan b/x.env", "DB_PASSWORD", "PlanValue111"),
+        ("old b/a.env", "DB_PASSWORD", "OldValue1111"),
+        ("new.env", "DB_PASSWORD", "NewValue2222"),
+        ("hunk.env", "DB_PASSWORD", "Hunk1Value77"),
+        ("hunk.env", "api_token", "Plus9Value99"),
+    }
+
+    def setUp(self):
+        self.init_repo()
+        for directory in ("web", "lib/b", "plan b", "old b"):
+            os.makedirs(os.path.join(self.repo, directory))
+        self.commit_files(
+            {
+                "web/.env": b"DB_PASSWORD=WebValue1111\n",
+                "lib/b/x.env": b"DB_PASSWORD=LibValue1111\n",
+                "plan b/x.env": b"DB_PASSWORD=PlanValue111\n",
+                "old b/a.env": (self.LINES + "DB_PASSWORD=OldValue1111\n").encode(),
+                "hunk.env": (
+                    b'++ b/other.env\n++"api_token": "Plus9Value99"\n'
+                    b"DB_PASSWORD=Hunk1Value77\n"
+                ),
+            },
+            "add env files",
+        )
+        _git(self.repo, "mv", "old b/a.env", "new.env")
+        self.commit_files(
+            {"new.env": (self.LINES + "DB_PASSWORD=NewValue2222\n").encode()},
+            "rename and rotate",
+        )
+        self.scanner = Scanner(default_config())
+
+    def test_full_scan_reports_the_real_paths(self):
+        result = self.scanner.scan(self.repo, ScanOptions())
+        found = {
+            (s.file, s.key, h.value) for s in result.secrets for h in s.history
+        }
+        self.assertEqual(self.WANT, found, "secrets: %r" % (result.secrets,))
+        # The set hides a duplicate: count every history entry too.
+        self.assertEqual(
+            len(self.WANT),
+            sum(len(s.history) for s in result.secrets),
+            "secrets: %r" % (result.secrets,),
+        )
+
+    def test_stream_scan_reports_the_real_paths(self):
+        out = self.out_path()
+        self.scanner.scan_stream(self.repo, out, ScanOptions())
+        entries = _read_jsonl(out)
+        found = {(e["file"], e["key"], e["value"]) for e in entries}
+        self.assertEqual(self.WANT, found, "entries: %r" % (entries,))
+        # The set hides a duplicate: count every entry too.
+        self.assertEqual(len(self.WANT), len(entries), "entries: %r" % (entries,))
 
 
 @unittest.skipIf(shutil.which("git") is None, "git not available")
