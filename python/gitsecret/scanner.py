@@ -269,79 +269,78 @@ class Scanner:
             # Build git command
             git_cmd = self._git_log_cmd(keyword, branch)
 
-            # Run git command
-            process = subprocess.Popen(
+            # Run git command. stderr is discarded: nobody reads it, and an
+            # unread PIPE could fill up and block git. The with block closes the
+            # pipes and reaps the process, also when parsing raises.
+            with subprocess.Popen(
                 git_cmd,
                 cwd=repo_path,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
                 text=True
-            )
+            ) as process:
+                current_file = None
+                current_commit = None
+                current_author = None
+                current_date = None
 
-            current_file = None
-            current_commit = None
-            current_author = None
-            current_date = None
+                for line in process.stdout:
+                    line = line.rstrip('\n')
 
-            for line in process.stdout:
-                line = line.rstrip('\n')
+                    # Parse commit header
+                    if line.startswith("COMMIT_START|"):
+                        parts = line.split("|", 3)  # Split on first 3 pipes only
+                        if len(parts) >= 4:
+                            current_commit = parts[1]
+                            current_author = parts[2]
+                            current_date = parts[3]
 
-                # Parse commit header
-                if line.startswith("COMMIT_START|"):
-                    parts = line.split("|", 3)  # Split on first 3 pipes only
-                    if len(parts) >= 4:
-                        current_commit = parts[1]
-                        current_author = parts[2]
-                        current_date = parts[3]
+                    # Parse file path
+                    elif line.startswith("diff --git"):
+                        match = re.search(r' b/(.+)$', line)
+                        if match:
+                            current_file = match.group(1)
 
-                # Parse file path
-                elif line.startswith("diff --git"):
-                    match = re.search(r' b/(.+)$', line)
-                    if match:
-                        current_file = match.group(1)
+                    # Parse content lines
+                    elif line.startswith("+") and not line.startswith("+++"):
+                        if current_file and self._keyword_in_line(keyword, line):
+                            content = line[1:]  # Remove leading +
 
-                # Parse content lines
-                elif line.startswith("+") and not line.startswith("+++"):
-                    if current_file and self._keyword_in_line(keyword, line):
-                        content = line[1:]  # Remove leading +
+                            # Extract key-value pair
+                            key, value, found = self.extract_key_value(content)
+                            if found and key and value:
+                                # Check ignored files
+                                if self.config.should_ignore_file(current_file):
+                                    continue
 
-                        # Extract key-value pair
-                        key, value, found = self.extract_key_value(content)
-                        if found and key and value:
-                            # Check ignored files
-                            if self.config.should_ignore_file(current_file):
-                                continue
+                                masked = mask_secret(value)
 
-                            masked = mask_secret(value)
+                                with lock:
+                                    if current_file not in index:
+                                        index[current_file] = {}
 
-                            with lock:
-                                if current_file not in index:
-                                    index[current_file] = {}
+                                    file_index = index[current_file]
 
-                                file_index = index[current_file]
+                                    if key not in file_index:
+                                        file_index[key] = SecretValue(
+                                            value=value,
+                                            masked_value=masked,
+                                            commits=[],
+                                            authors=[],
+                                            first_seen="",
+                                            last_seen=""
+                                        )
 
-                                if key not in file_index:
-                                    file_index[key] = SecretValue(
-                                        value=value,
-                                        masked_value=masked,
-                                        commits=[],
-                                        authors=[],
-                                        first_seen="",
-                                        last_seen=""
-                                    )
+                                    secret_value = file_index[key]
+                                    if current_commit not in secret_value.commits:
+                                        secret_value.commits.append(current_commit)
+                                    if current_author not in secret_value.authors:
+                                        secret_value.authors.append(current_author)
 
-                                secret_value = file_index[key]
-                                if current_commit not in secret_value.commits:
-                                    secret_value.commits.append(current_commit)
-                                if current_author not in secret_value.authors:
-                                    secret_value.authors.append(current_author)
-
-                                if not secret_value.first_seen or current_date < secret_value.first_seen:
-                                    secret_value.first_seen = current_date
-                                if not secret_value.last_seen or current_date > secret_value.last_seen:
-                                    secret_value.last_seen = current_date
-
-            process.wait()
+                                    if not secret_value.first_seen or current_date < secret_value.first_seen:
+                                        secret_value.first_seen = current_date
+                                    if not secret_value.last_seen or current_date > secret_value.last_seen:
+                                        secret_value.last_seen = current_date
 
         except Exception:
             pass
@@ -421,72 +420,72 @@ class Scanner:
         try:
             git_cmd = self._git_log_cmd(keyword, branch)
 
-            process = subprocess.Popen(
+            # stderr is discarded: nobody reads it, and an unread PIPE could
+            # fill up and block git. The with block closes the pipes and reaps
+            # the process, also when parsing raises.
+            with subprocess.Popen(
                 git_cmd,
                 cwd=repo_path,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
                 text=True
-            )
+            ) as process:
+                current_file = None
+                current_commit = None
+                current_author = None
+                current_date = None
 
-            current_file = None
-            current_commit = None
-            current_author = None
-            current_date = None
+                for line in process.stdout:
+                    line = line.rstrip('\n')
 
-            for line in process.stdout:
-                line = line.rstrip('\n')
+                    if line.startswith("COMMIT_START|"):
+                        parts = line.split("|", 3)
+                        if len(parts) >= 4:
+                            current_commit = parts[1]
+                            current_author = parts[2]
+                            current_date = parts[3]
 
-                if line.startswith("COMMIT_START|"):
-                    parts = line.split("|", 3)
-                    if len(parts) >= 4:
-                        current_commit = parts[1]
-                        current_author = parts[2]
-                        current_date = parts[3]
+                    elif line.startswith("diff --git"):
+                        match = re.search(r' b/(.+)$', line)
+                        if match:
+                            current_file = match.group(1)
 
-                elif line.startswith("diff --git"):
-                    match = re.search(r' b/(.+)$', line)
-                    if match:
-                        current_file = match.group(1)
+                    elif line.startswith("+") and not line.startswith("+++"):
+                        if current_file and self._keyword_in_line(keyword, line):
+                            content = line[1:]
 
-                elif line.startswith("+") and not line.startswith("+++"):
-                    if current_file and self._keyword_in_line(keyword, line):
-                        content = line[1:]
+                            key, value, found = self.extract_key_value(content)
+                            if found and key and value:
+                                if self.config.should_ignore_file(current_file):
+                                    continue
 
-                        key, value, found = self.extract_key_value(content)
-                        if found and key and value:
-                            if self.config.should_ignore_file(current_file):
-                                continue
+                                # Dedup by file|key|value
+                                dedup_key = f"{current_file}|{key}|{value}"
+                                if dedup_key in seen:
+                                    continue
+                                seen.add(dedup_key)
 
-                            # Dedup by file|key|value
-                            dedup_key = f"{current_file}|{key}|{value}"
-                            if dedup_key in seen:
-                                continue
-                            seen.add(dedup_key)
+                                # Determine type
+                                secret_type = "unknown"
+                                for keyword_group in self.config.keywords:
+                                    if key in keyword_group.patterns:
+                                        secret_type = keyword_group.name
+                                        break
 
-                            # Determine type
-                            secret_type = "unknown"
-                            for keyword_group in self.config.keywords:
-                                if key in keyword_group.patterns:
-                                    secret_type = keyword_group.name
-                                    break
+                                masked = mask_secret(value)
 
-                            masked = mask_secret(value)
+                                entry = StreamEntry(
+                                    file=current_file,
+                                    key=key,
+                                    value=value,
+                                    masked_value=masked,
+                                    type=secret_type,
+                                    commit=current_commit,
+                                    author=current_author,
+                                    date=current_date
+                                )
 
-                            entry = StreamEntry(
-                                file=current_file,
-                                key=key,
-                                value=value,
-                                masked_value=masked,
-                                type=secret_type,
-                                commit=current_commit,
-                                author=current_author,
-                                date=current_date
-                            )
-
-                            file.write(json.dumps(entry.to_dict()) + "\n")
-
-            process.wait()
+                                file.write(json.dumps(entry.to_dict()) + "\n")
 
         except Exception:
             pass
@@ -537,7 +536,7 @@ class Scanner:
                     with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
                         for line_num, line in enumerate(f, 1):
                             for keyword in keywords:
-                                if keyword in line:
+                                if self._keyword_in_line(keyword, line):
                                     key, value, found = self.extract_key_value(line)
                                     if found and key and value:
                                         if rel_path not in index:
@@ -607,7 +606,7 @@ class Scanner:
                         with open(file_path, 'r', encoding='utf-8', errors='ignore') as file:
                             for line in file:
                                 for keyword in keywords:
-                                    if keyword in line:
+                                    if self._keyword_in_line(keyword, line):
                                         key, value, found = self.extract_key_value(line)
                                         if found and key and value:
                                             dedup_key = f"{rel_path}|{key}|{value}"
