@@ -6,7 +6,9 @@ files, the time limit of the tools and of git gc, and the BFG call.
 git runs with GIT_CONFIG_GLOBAL=/dev/null (init_repo, a
 mock.patch.dict(os.environ) undone by addCleanup). These tests need no
 git-filter-repo: a refusal comes before any tool, and a failing tool is
-simulated (the end-to-end cleans are in test_flux.py).
+simulated (the end-to-end cleans are in test_flux.py), except the few that
+run it on a detached HEAD or with an old already_ran marker, which are
+skipped where it is not installed.
 """
 
 import dataclasses
@@ -16,6 +18,7 @@ import signal
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -289,6 +292,104 @@ class CleanRefusalTest(_FlowRepoMixin, unittest.TestCase):
         self.assertTrue(result.success, result.message)
         self.assertTrue(result.dry_run)
         self.assertEqual(before, self.snapshot())
+
+
+@unittest.skipIf(not HAS_GIT, "git not available")
+class DetachedHeadTest(_FlowRepoMixin, unittest.TestCase):
+    """A detached HEAD is refused, before anything is touched, for the tools
+    that leave it on the old commits (filter-branch, BFG): the secrets would
+    stay reachable from HEAD. git-filter-repo moves it to the new history, so
+    it is not refused. The refusal needs no tool: it comes before any."""
+
+    def setUp(self):
+        self.make_flow_repo()
+        self.loaded = self.scan_and_load("full")
+        _git(self.repo, "checkout", "-q", "--detach")
+        self.assertEqual(1, self.symbolic_ref_status())
+
+    def symbolic_ref_status(self):
+        return subprocess.run(
+            ["git", "symbolic-ref", "-q", "HEAD"], cwd=self.repo,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ).returncode
+
+    def snapshot(self):
+        return (
+            _git(self.repo, "for-each-ref").stdout,
+            _git(self.repo, "rev-parse", "HEAD").stdout,
+            _git(self.repo, "log", "--all", "-p").stdout,
+            self.status(),
+            tuple(self.read_bytes(n) for n in (".env", "web/.env")),
+        )
+
+    def test_filter_branch_and_bfg_are_refused_and_nothing_changes(self):
+        for tool in ("filter-branch", "bfg"):
+            with self.subTest(tool=tool):
+                before = self.snapshot()
+                result = Cleaner().clean(
+                    self.repo, self.loaded.secrets,
+                    tui.clean_options(self.loaded, tool, dry_run=False),
+                )
+                self.assertFalse(result.success, result.message)
+                self.assertTrue(result.message.startswith("Cannot clean history: "), result.message)
+                self.assertIn("HEAD is detached", result.message)
+                self.assertIn(tool + " would leave it on the old commits", result.message)
+                self.assertIn("git switch <branch>", result.message)
+                self.assertEqual([], [v for v in VALUES if v in result.message])
+                self.assertEqual("", result.backup_branch)
+                self.assertEqual(
+                    "", _git(self.repo, "branch", "--list", "backup-before-clean-*").stdout
+                )
+                self.assertEqual(before, self.snapshot())
+                self.assertEqual(1, self.symbolic_ref_status())
+
+    def test_the_check_refuses_every_tool_but_filter_repo(self):
+        cleaner_ = Cleaner()
+        for tool in ("filter-branch", "bfg"):
+            with self.subTest(tool=tool):
+                with self.assertRaises(cleaner._CleanRefused) as raised:
+                    cleaner_._check_head_attached(self.repo, tool)
+                self.assertIn("HEAD is detached", str(raised.exception))
+        cleaner_._check_head_attached(self.repo, "filter-repo")  # does not raise
+
+    def test_an_attached_head_is_not_refused(self):
+        _git(self.repo, "checkout", "-q", "-")
+        self.assertEqual(0, self.symbolic_ref_status())
+        for tool in ("filter-branch", "bfg", "filter-repo"):
+            with self.subTest(tool=tool):
+                Cleaner()._check_head_attached(self.repo, tool)  # does not raise
+
+    @unittest.skipIf(not HAS_FILTER_REPO, "git-filter-repo not installed")
+    def test_filter_repo_cleans_a_detached_head(self):
+        self.clean_like_the_menu(self.loaded, "filter-repo")  # success, no secret in git log --all -p
+        head =_git(self.repo, "show", "HEAD:.env").stdout
+        self.assertEqual([], [v for v in VALUES if v in head])
+        self.assertIn("***REMOVED***", head)
+
+
+@unittest.skipIf(not HAS_GIT, "git not available")
+@unittest.skipIf(not HAS_FILTER_REPO, "git-filter-repo not installed")
+class FilterRepoMarkerTest(_FlowRepoMixin, unittest.TestCase):
+    """A filter-repo/already_ran left in the git directory by a previous run
+    (older than a day: filter-repo asks on stdin whether to continue it,
+    and a clean has none to answer) does not stop the clean."""
+
+    def setUp(self):
+        self.make_flow_repo()
+        self.loaded = self.scan_and_load("full")
+        self.marker = os.path.join(self.repo, ".git", "filter-repo", "already_ran")
+        os.makedirs(os.path.dirname(self.marker))
+        with open(self.marker, "w", encoding="ascii") as f:
+            f.write("")
+        self.two_days_ago = time.time() - 2 * 24 * 3600
+        os.utime(self.marker, (self.two_days_ago, self.two_days_ago))
+
+    def test_an_old_marker_does_not_stop_the_clean(self):
+        self.clean_like_the_menu(self.loaded, "filter-repo")  # no secret in git log --all -p
+        # The marker is not the old one any more (gone, or written again by
+        # this run).
+        if os.path.lexists(self.marker):
+            self.assertGreater(os.stat(self.marker).st_mtime, self.two_days_ago + 24 * 3600)
 
 
 @unittest.skipIf(not HAS_GIT, "git not available")
@@ -839,10 +940,27 @@ class HistoryToolCallTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp_dir = tmp.name
 
+    @property
+    def git_dir(self):
+        # What the fake "git rev-parse --absolute-git-dir" answers.
+        return os.path.join(self.work_dir, ".git")
+
+    def fake_rev_parse(self, cmd):
+        """The answer to the git rev-parse that finds the git directory (not
+        a call of a history tool: it is not recorded), None for any other
+        command."""
+        if list(cmd[:2]) == ["git", "rev-parse"]:
+            self.assertEqual(["--absolute-git-dir"], list(cmd[2:]))
+            return subprocess.CompletedProcess(cmd, 0, stdout=os.fsencode(self.git_dir) + b"\n")
+        return None
+
     def calls_of(self, method, *args, force=True):
         calls = []
 
         def fake_run(cmd, **kwargs):
+            answer = self.fake_rev_parse(cmd)
+            if answer is not None:
+                return answer
             calls.append((list(cmd), kwargs))
             return subprocess.CompletedProcess(cmd, 0)
 
@@ -869,9 +987,62 @@ class HistoryToolCallTest(unittest.TestCase):
         )
         self.assertEqual(self.work_dir, calls[0][1].get("cwd"))
         self.assert_no_time_limit(calls)
+        # No stdin: filter-repo can never wait on a prompt (it asks whether to
+        # continue a previous run that is more than a day old).
+        self.assertEqual(subprocess.DEVNULL, calls[0][1].get("stdin"))
         with open(replacements, encoding="utf-8") as f:
             self.assertEqual("regex:Secret1Value==>***REMOVED***\n", f.read())
         self.assertEqual([], os.listdir(self.work_dir))
+
+    def make_marker(self):
+        """A filter-repo/already_ran in the (fake) git directory; its path."""
+        marker = os.path.join(self.git_dir, "filter-repo", "already_ran")
+        os.makedirs(os.path.dirname(marker))
+        with open(marker, "w", encoding="ascii") as f:
+            f.write("")
+        return marker
+
+    def test_filter_repo_starts_a_new_run(self):
+        # The marker of a previous run is gone when filter-repo starts: an old
+        # one would make it ask on stdin, a recent one continue that run.
+        marker = self.make_marker()
+        seen = []
+
+        def fake_run(cmd, **kwargs):
+            answer = self.fake_rev_parse(cmd)
+            if answer is not None:
+                return answer
+            seen.append((list(cmd[:2]), os.path.lexists(marker)))
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch.object(cleaner.subprocess, "run", side_effect=fake_run):
+            Cleaner()._clean_with_filter_repo(
+                self.work_dir, ["Secret1Value"], CleanOptions(force=True), self.tmp_dir
+            )
+        self.assertEqual([(["git", "filter-repo"], False)], seen)
+        self.assertFalse(os.path.lexists(marker))
+
+    def test_a_marker_that_cannot_be_removed_stops_before_filter_repo(self):
+        # Any OSError but a missing file fails the clean (here a directory
+        # cannot be removed like a file), as a failing tool does.
+        marker = self.make_marker()
+        os.remove(marker)
+        os.mkdir(marker)
+        seen = []
+
+        def fake_run(cmd, **kwargs):
+            answer = self.fake_rev_parse(cmd)
+            if answer is not None:
+                return answer
+            seen.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with mock.patch.object(cleaner.subprocess, "run", side_effect=fake_run):
+            with self.assertRaises(OSError):
+                Cleaner()._clean_with_filter_repo(
+                    self.work_dir, ["Secret1Value"], CleanOptions(force=True), self.tmp_dir
+                )
+        self.assertEqual([], seen)
 
     def test_filter_repo_without_force(self):
         # A dry run, or a caller that did not confirm, does not force.

@@ -427,7 +427,9 @@ class Cleaner:
         is not in a git repository; a rebase, git am, merge, cherry-pick,
         revert or bisect is in progress; the repository has other
         worktrees; it has stash entries (the reflog expiry would lose
-        them); a tracked file is marked assume-unchanged or skip-worktree
+        them); HEAD is detached and the tool is not git-filter-repo (the
+        others leave HEAD on the old commits; a bare repository has no such
+        check); a tracked file is marked assume-unchanged or skip-worktree
         (git status hides its changes); or a tracked file has staged or
         unstaged changes and is not one of the current files this clean
         rewrites (opts.file_paths for "both", none for "history").
@@ -513,6 +515,7 @@ class Cleaner:
                 self._check_single_worktree(work_dir)
                 self._check_no_stash(work_dir)
                 if not bare:
+                    self._check_head_attached(work_dir, tool)
                     # Source "history" rewrites no current file: no dirty
                     # tracked file is allowed, its change would be discarded.
                     saved = self._check_uncommitted(
@@ -701,6 +704,32 @@ class Cleaner:
         if status != 1:
             raise _CleanRefused(
                 f"Cannot clean history: git rev-parse --verify refs/stash failed (exit status {status})"
+            )
+
+    def _check_head_attached(self, work_dir: str, tool: str) -> None:
+        """Refuse (_CleanRefused) a detached HEAD ("git symbolic-ref -q HEAD"
+        exits with status 1) for the tools that leave it behind.
+        git-filter-repo moves a detached HEAD to the new history; the other
+        tools (filter-branch, BFG) only rewrite the branches and tags, so
+        HEAD would stay on the old commits, secrets included. A tool other
+        than filter-repo is run as filter-branch (see _rewrite_history)."""
+        if tool == "filter-repo":
+            return
+        try:
+            status = _git_exit_status(work_dir, "symbolic-ref", "-q", "HEAD")
+        except (subprocess.SubprocessError, OSError) as e:
+            raise _CleanRefused(
+                f"Cannot clean history: git symbolic-ref HEAD failed ({_failure_text(e)})"
+            ) from e
+        if status == 1:
+            raise _CleanRefused(
+                f"Cannot clean history: HEAD is detached, and {tool} would leave it "
+                "on the old commits, which hold the secrets. Check out a branch "
+                "first (git switch <branch>), then run Clean again."
+            )
+        if status != 0:
+            raise _CleanRefused(
+                f"Cannot clean history: git symbolic-ref HEAD failed (exit status {status})"
             )
 
     def _check_uncommitted(
@@ -1051,7 +1080,9 @@ class Cleaner:
         tmp_dir: str,
     ) -> None:
         """Clean using git-filter-repo, its replacement file in tmp_dir.
-        force gives --force (see CleanOptions)."""
+        force gives --force (see CleanOptions), and the marker of a previous
+        run is removed first. The tool gets no stdin, so it can never wait for
+        an answer: it fails instead."""
         path = os.path.join(tmp_dir, "replacements.txt")
         with open(path, "w", encoding="utf-8", newline="\n") as f:
             for pattern in patterns:
@@ -1060,8 +1091,27 @@ class Cleaner:
         cmd = ["git", "filter-repo", "--replace-text", path]
         if opts.force:
             cmd.append("--force")
+            # filter-repo leaves <git dir>/filter-repo/already_ran after a
+            # run. A marker older than a day makes it ask on stdin whether to
+            # continue the previous run, and a recent one makes it treat this
+            # run as a continuation of that one: either way, make it a new
+            # run. Only a missing file is ignored: any other OSError fails
+            # the clean like a tool failure (see _rewrite_history).
+            git_dir = os.fsdecode(
+                _run_git(work_dir, "rev-parse", "--absolute-git-dir").rstrip(b"\n")
+            )
+            try:
+                os.remove(os.path.join(git_dir, "filter-repo", "already_ran"))
+            except FileNotFoundError:
+                pass
 
-        subprocess.run(cmd, cwd=work_dir, check=True, timeout=_NO_TIME_LIMIT)
+        subprocess.run(
+            cmd,
+            cwd=work_dir,
+            check=True,
+            timeout=_NO_TIME_LIMIT,
+            stdin=subprocess.DEVNULL,
+        )
 
     def _clean_with_bfg(
         self,
